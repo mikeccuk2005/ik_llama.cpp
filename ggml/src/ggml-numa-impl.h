@@ -110,8 +110,10 @@ static inline void ggml_numa_expert_rows(bool owned, int node, int64_t rows, int
     (void) owned; (void) node; *row0 = 0; *nrows = rows;
 }
 
+#ifndef GGML_NUMA_MIRROR_IN_GGML_C
 static inline void * ggml_numa_tensor_data(const struct ggml_tensor * t, int node) { (void) node; return t->data; }
 static inline int  ggml_numa_node_for_thread(int ith, int nth) { (void) ith; (void) nth; return 0; }
+#endif // !GGML_NUMA_MIRROR_IN_GGML_C
 static inline int64_t ggml_numa_owner_boundary(int64_t rows) { return rows; }
 static inline bool ggml_numa_owner_range(const struct ggml_tensor * w, int ith, int nth, int64_t * row0, int64_t * row1, int * ith_n, int * nth_n) {
     (void) w; (void) ith; (void) nth; (void) row0; (void) row1; (void) ith_n; (void) nth_n; return false;
@@ -127,7 +129,9 @@ static inline void ggml_numa_replicate_kv_write(struct ggml_tensor * dst, int it
 static inline bool ggml_numa_barrier_try_acquire(int n_threads, int n_batch) { (void) n_threads; (void) n_batch; return false; }
 static inline void ggml_numa_barrier_release(void) {}
 static inline void ggml_numa_set_thread_node(int node) { (void) node; }
+#ifndef GGML_NUMA_MIRROR_IN_GGML_C
 static inline bool ggml_numa_shard_active(void) { return false; }
 static inline int  ggml_numa_node_count(void) { return 1; }
+#endif // !GGML_NUMA_MIRROR_IN_GGML_C
 
 #endif // GGML_NUMA_SHARD
