@@ -178,6 +178,15 @@ struct llama_kv_cache {
     std::vector<struct ggml_context *> ctxs;
     std::vector<ggml_backend_buffer_t> bufs;
 
+    // NUMA mirror: per-(host KV buffer) node-local copies. node_base[0] aliases the original
+    // buffer; node_base[1..n-1] are extra copies from ggml_numa_alloc, freed in the destructor.
+    struct numa_mirror_buffer {
+        ggml_backend_buffer_t buf;
+        size_t size;
+        void * node_base[GGML_NUMA_MAX_NODES];
+    };
+    std::vector<numa_mirror_buffer> numa_mirror_bufs;
+
 #ifdef GGML_NUMA_SHARD
     // --numa shard: per-node copies of each host KV buffer. node_base[0] is the original buffer; the others are
     // allocated with ggml_numa_alloc and freed in the destructor.
@@ -369,6 +378,18 @@ struct llama_kv_cache {
     bool per_step_restore(ggml_backend_sched_t sched, llama_ckpt_data ckpt_type, int step, uint32_t slot);
 
     ~llama_kv_cache() {
+        // release NUMA mirror per-tensor pointer tables and the extra node-local KV copies
+        for (struct ggml_context * ctx : ctxs) {
+            for (struct ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+                ggml_numa_tensor_clear_mirror(t);
+            }
+        }
+        for (auto & mb : numa_mirror_bufs) {
+            for (int n = 1; n < ggml_numa_node_count(); ++n) { // node_base[0] aliases the original buffer
+                ggml_numa_free(mb.node_base[n], mb.size);
+            }
+        }
+        numa_mirror_bufs.clear();
 #ifdef GGML_NUMA_SHARD
         llama_numa_free_kv_copies(*this);
 #endif
