@@ -8669,13 +8669,6 @@ static int llama_decode_internal(
         }
     }
 
-    auto & ckpt = kv_self.ckpt;
-    bool capture_conv = ckpt.conv_slot >= 0 && ckpt.saved;
-    if (capture_conv) {
-        capture_conv = ckpt.per_step_n_tokens == 0 && n_tokens_all > 1 && batch_all.n_tokens <= ckpt.per_step_max_allocated;
-        ckpt.per_step_n_tokens = capture_conv ? batch_all.n_tokens : -1;
-    }
-
     // Hybrid (delta-net) archs need each sequence's tokens contiguous within a ubatch,
     // otherwise the per-ubatch check below has to fall back to single-token chunking.
     // Callers such as batched-bench and the server interleave sequences token by token,
@@ -8689,7 +8682,7 @@ static int llama_decode_internal(
     std::vector<int32_t>        rg_out;
     std::vector<int32_t>        rg_perm;
 
-    if (model.arch == LLM_ARCH_QWEN4EXP && n_tokens_all > 1 &&
+    if (llm_arch_is_hybrid(model.arch) && n_tokens_all > 1 &&
             batch_all.token && batch_all.pos && batch_all.n_seq_id && batch_all.seq_id) {
         bool already_grouped = true;
         for (uint32_t i = 1; i < n_tokens_all; ++i) {
@@ -8701,7 +8694,18 @@ static int llama_decode_internal(
             }
         }
 
-        if (!already_grouped) {
+        // Regrouping permutes batch.logits along with the tokens. The server caches,
+        // per slot, the batch index of that slot's last token and later looks it up
+        // with llama_get_logits_ith(), so a sparse flag set (one per sequence) must
+        // not be permuted: index 2 would then hold a token whose flag is false and
+        // the lookup aborts. Only regroup when every token carries a flag, or none do.
+        // Only regroup when the caller asked for no logits at all. A speculative
+        // verification batch flags every drafted token, and the server then looks up
+        // its per-slot index with llama_get_logits_ith(); permuting dense flags
+        // invalidates that index just as surely as permuting sparse ones does.
+        const bool permute_safe = !batch_all.logits;
+
+        if (permute_safe && !already_grouped) {
             std::vector<int32_t> perm(n_tokens_all);
             for (uint32_t i = 0; i < n_tokens_all; ++i) {
                 perm[i] = (int32_t) i;
@@ -8751,6 +8755,13 @@ static int llama_decode_internal(
             LLAMA_LOG_INFO("%s: regrouped %u tokens by seq_id for hybrid attention\n",
                     __func__, n_tokens_all);
         }
+    }
+
+    auto & ckpt = kv_self.ckpt;
+    bool capture_conv = ckpt.conv_slot >= 0 && ckpt.saved;
+    if (capture_conv) {
+        capture_conv = ckpt.per_step_n_tokens == 0 && n_tokens_all > 1 && batch_all.n_tokens <= ckpt.per_step_max_allocated;
+        ckpt.per_step_n_tokens = capture_conv ? batch_all.n_tokens : -1;
     }
 
     bool warned_hybrid_mixed_repeat = false;
@@ -8822,9 +8833,10 @@ static int llama_decode_internal(
                 }
 
                 if (!all_same && !all_unique && run_len < n_tokens) {
-                    n_tokens = model.arch == LLM_ARCH_QWEN4EXP ? run_len : 1;
-                    if (n_tokens == 1) {
+                    n_tokens = run_len;
+                    if (run_len == 1) {
                         // alternating singleton sequences, nothing to group
+                        lctx.n_single_token_fallbacks++;
                         if (!warned_hybrid_mixed_repeat) {
                             LLAMA_LOG_WARN("%s: hybrid model batch interleaves sequence ids; falling back to single-token chunking\n", __func__);
                             warned_hybrid_mixed_repeat = true;
