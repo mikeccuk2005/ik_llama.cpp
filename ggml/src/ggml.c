@@ -19488,6 +19488,15 @@ static int ggml_compute_forward_mul_mat(
 
 #if GGML_USE_IQK_MULMAT
     if (dst->type == GGML_TYPE_F32 && (src1->type == vec_dot_type || vec_dot_type == type_traits[type].vec_dot_type)) {
+        {
+            static int dbg_mm = 0;
+            if (getenv("GGML_MM_DEBUG") && dbg_mm < 12) {
+                dbg_mm++;
+                fprintf(stderr, "mm[%d]: ne01=%lld ne11=%lld ne00=%lld ne12=%lld ith=%d nth=%d src1=%s\n",
+                        dbg_mm, (long long)ne01, (long long)ne11, (long long)ne00,
+                        (long long)ne12, ith, nth, src1->name);
+            }
+        }
         const int numa_result = ggml_numa_mul_mat(dst, src1->type, src1->data,
                 nb11, nb12, nb13, ith, nth, NULL);
         if ((numa_result >= 0 ? numa_result : iqk_mul_mat_4d(ne01, ne11, ne00,
