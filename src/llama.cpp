@@ -15745,7 +15745,8 @@ float * llama_get_logits_ith(struct llama_context * ctx, int32_t i) {
 
         return ctx->logits + (size_t) j*ctx->model.hparams.n_vocab;
     } catch (const std::exception & err) {
-        LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
+        LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s (n_outputs=%d, output_ids=%zu)\n",
+                __func__, i, err.what(), ctx->n_outputs, ctx->output_ids.size());
 #ifndef NDEBUG
         GGML_ABORT("fatal error");
 #endif
