@@ -439,6 +439,9 @@ public:
     const std::vector<llama_token>& get_text_tokens() const;
     const std::vector<llama_token>& get_text_tokens_for_spec(std::vector<llama_token> & scratch) const;
 
+    // raw token list; media positions hold LLAMA_TOKEN_NULL, so check has_mtmd_data() first
+    const std::vector<llama_token>& tokens_ref() const { return tokens; }
+
     // for compatibility with speculative decoding
     void set_token(llama_pos pos, llama_token id);
 
