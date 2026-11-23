@@ -787,7 +787,10 @@ struct llama_model {
     bool khad_pretransformed = false;
     bool defer_ple_copies = false;
 
-    bool up_gate_repacked = false;
+    // Set once -muge data has been interleaved into ffn_up_gate_exps. The repack is not
+    // idempotent: afterwards ffn_up_exps/ffn_gate_exps are views into the merged tensor, so a
+    // second run re-interleaves interleaved data and every context on the model decodes garbage.
+    mutable bool up_gate_repacked = false;
 
     ~llama_model();
 

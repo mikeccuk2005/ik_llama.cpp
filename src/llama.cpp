@@ -11145,9 +11145,8 @@ static void llama_mirror_kv_cache(struct llama_kv_cache & cache) {
 static void llama_repack_up_gate_exps(llama_context & lctx) {
     auto & model = const_cast<llama_model &>(lctx.model);
     if (model.up_gate_repacked) {
-        return;
+        return; // already interleaved by an earlier context on this model
     }
-    model.up_gate_repacked = true;
     bool needs_repack = false;
     for (auto & l : model.layers) {
         if (l.ffn_up_gate_exps && l.ffn_up_exps && l.ffn_gate_exps &&
@@ -11230,6 +11229,7 @@ static void llama_repack_up_gate_exps(llama_context & lctx) {
             }
         }
     }
+    model.up_gate_repacked = true;
 }
 
 struct llama_context * llama_init_from_model(
