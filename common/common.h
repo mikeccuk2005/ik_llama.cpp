@@ -509,8 +509,9 @@ struct gpt_params {
     // Allow speculative stages (MTP and anything else in the chain) to run with
     // n_parallel > 1. Each slot gets its own common_speculative instance, so the
     // state is already per-slot; this opts out of the conservative single-slot
-    // guard. Off by default: verify accept rates and outputs before relying on it.
-    bool spec_parallel     = false;
+    // guard. "auto" (default): enabled when n_parallel > 1 and a stage chain is
+    // configured. "on"/"off": force it either way.
+    std::string spec_parallel = "auto"; // auto|on|off
     // Cap on slots that run MTP at the same time (0 = no cap). A slot outside the cap
     // decodes normally, keeps its MTP hidden/KV state warm, and takes a seat once one frees.
     int  max_mtp_concurrent = 0;
@@ -665,6 +666,8 @@ std::pair<int, char**> parse_command_line(const std::string& commandLine);
 void free_command_line(int argc, char** argv);
 
 void gpt_params_handle_hf_token(gpt_params & params);
+// resolve the spec_parallel tri-state ("auto" enables with n_parallel > 1 when stages exist)
+bool common_speculative_parallel_enabled(const gpt_params & params_base);
 void gpt_params_parse_from_env(gpt_params & params);
 void gpt_params_handle_model_default(gpt_params & params);
 

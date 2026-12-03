@@ -20060,11 +20060,9 @@ static int ggml_compute_forward_mul_mat(
                                       nth, &mm_na, &mm_nth_a);
 #endif
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
-        bool iqk_ok = false;
         // With the split active only the AMX group enters the iqk path; the other
         // group computes the high columns with ggml's own vec_dot below.
-        if (!mm_split || ith < mm_nth_a) {
-            iqk_ok = iqk_mul_mat_4d(ne01, ne11, ne00,
+        if ((!mm_split || ith < mm_nth_a) && iqk_mul_mat_4d(ne01, ne11, ne00,
                     ne02, ne03, ne12, ne13, nb02, nb03, row_size*ne11, row_size*ne11*ne12,
                     nb2/sizeof(float), nb3/sizeof(float),
                     src0->type, src0_data, nb01,
@@ -32443,7 +32441,7 @@ bool ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_it
     {
         const int ith = omp_get_thread_num();
         const int nth = omp_get_num_threads();
-        set_numa_thread_affinity(ith);
+        set_numa_thread_affinity(ith, nt);
 #if defined(__gnu_linux__)
         if (g_hc_n_aff > 0) {
             const int cpu = g_hc_aff[ith % g_hc_n_aff];

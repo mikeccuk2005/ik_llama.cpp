@@ -359,6 +359,18 @@ std::string common_speculative_stage_chain_to_str(const common_params_speculativ
 
     return oss.str();
 }
+
+bool common_speculative_parallel_enabled(const gpt_params & params_base) {
+    if (params_base.spec_parallel == "on") {
+        return true;
+    }
+    if (params_base.spec_parallel == "off") {
+        return false;
+    }
+    // auto: a configured stage chain plus more than one slot means the operator
+    // wants speculation and parallel slots together; per-slot spec state makes it safe.
+    return params_base.n_parallel > 1 && !params_base.speculative.get_resolved_stages().empty();
+}
 //
 // Environment variable utils
 //
@@ -1860,7 +1872,20 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
             "repeated --spec-type SPEC[:k=v,...] entries, e.g. --spec-type ngram-mod:n_max=64,n_min=2,ngram_size_n=8 --spec-type mtp:n_max=1,p_min=0.0");
     }
     if (arg == "--spec-parallel") {
-        params.spec_parallel = true;
+        // bare flag keeps the legacy meaning (force on); optional value picks the mode
+        params.spec_parallel = "on";
+        if (i + 1 < argc) {
+            const std::string next = argv[i+1];
+            if (!next.empty() && next[0] != '-' &&
+                    (next == "auto" || next == "on" || next == "off")) {
+                params.spec_parallel = next;
+                i++;
+            }
+        }
+        return true;
+    }
+    if (arg == "--spec-parallel=auto" || arg == "--spec-parallel=on" || arg == "--spec-parallel=off") {
+        params.spec_parallel = arg.substr(arg.find('=') + 1);
         return true;
     }
     if (arg == "--max-mtp-concurrent") {
@@ -3465,7 +3490,7 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "-v,    --verbose",              "print verbose information" });
     options.push_back({ "*",           "       --minilog",              "print important information" });
     options.push_back({ "*",           "       --loglevel LVL",         "log level: off|error|warn|info|debug (default: info)" });
-    options.push_back({ "*",           "       --spec-parallel",        "allow speculative stages (incl. MTP) with -np > 1 (default: off)" });
+    options.push_back({ "*",           "       --spec-parallel [auto|on|off]", "allow speculative stages (incl. MTP) with -np > 1 (default: auto - on when -np > 1 with stages configured)" });
     options.push_back({ "*",           "       --max-mtp-concurrent N", "max slots running MTP at once; others decode normally until a seat frees (default: 0 = no cap)" });
     options.push_back({ "*",           "       --verbosity N",          "set specific verbosity level (default: %d)", params.verbosity });
     options.push_back({ "*",           "       --verbose-prompt",       "print a verbose prompt before generation (default: %s)", params.verbose_prompt ? "true" : "false" });
