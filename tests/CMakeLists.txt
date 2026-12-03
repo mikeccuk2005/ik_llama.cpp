@@ -125,6 +125,9 @@ llama_test(test-sampling-history)
 llama_build(test-ngram-cache.cpp)
 llama_test(test-ngram-cache)
 
+llama_build(test-mamba2.cpp)
+llama_test(test-mamba2)
+
 # build test-tokenizer-0 target once and add many tests
 add_executable(test-tokenizer-0 test-tokenizer-0.cpp)
 target_link_libraries(test-tokenizer-0 PRIVATE common)
@@ -196,6 +199,7 @@ llama_build_and_test(test-chat-template.cpp )
 llama_build_and_test(test-json-partial.cpp )
 llama_build_and_test(test-cpu-affinity.cpp )
 llama_build_and_test(test-nanbeige-loop.cpp )
+llama_build_and_test(test-sensenova-loop.cpp )
 #llama_build_and_test(test-log.cpp)
 llama_build_and_test(
     test-peg-parser.cpp
@@ -212,6 +216,9 @@ llama_build_and_test(test-regex-partial.cpp)
 
 llama_build_and_test(test-iq4-ks-kt-decode.cpp)
 target_include_directories(test-iq4-ks-kt-decode PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+
+llama_build_and_test(test-quant-scale.cpp)
+target_include_directories(test-quant-scale PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 
 # llama_target_and_test(test-opt.cpp) # SLOW
 

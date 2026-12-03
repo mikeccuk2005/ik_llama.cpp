@@ -270,6 +270,8 @@ struct llm_build_context {
 
     ggml_cgraph * build_bert();
 
+    ggml_cgraph * build_inkling2_loop();
+
     ggml_cgraph * build_bloom();
 
     ggml_cgraph * build_mpt();
@@ -298,6 +300,7 @@ struct llm_build_context {
     ggml_cgraph * build_qwen3next();
     ggml_cgraph * build_qwen4exp();
 
+    ggml_tensor * build_conv_window(ggml_cgraph * gf, ggml_tensor * past, ggml_tensor * x, int il, int channel_offset);
     ggml_tensor * build_lfm_shortconv(ggml_cgraph * gf, ggml_tensor * input, ggml_tensor * state_seq,
             uint32_t state_seq_id, bool reset_state, int il);
 
@@ -343,6 +346,10 @@ struct llm_build_context {
     ggml_cgraph * build_starcoder2();
 
     ggml_cgraph * build_mamba();
+
+    ggml_cgraph * build_nemotron_h();
+
+    ggml_tensor * build_nemotron_mamba2(ggml_cgraph * gf, ggml_tensor * cur, ggml_tensor * ssm_ids, int il);
 
     ggml_cgraph * build_command_r();
 
@@ -406,6 +413,17 @@ struct llm_build_context {
         int64_t n_embd,
         int64_t n_stream);
 
+    // mHC weight+bias router: returns the branch input, post/comb go to build_mhc_post()
+    ggml_tensor * build_mhc_pre_weight_bias(
+        ggml_tensor * x,
+        ggml_tensor * w,
+        ggml_tensor * b,
+        int64_t n_stream,
+        int n_iters,
+        ggml_tensor ** post_out,
+        ggml_tensor ** comb_out,
+        float input_scale = 1.0f);
+
     ggml_tensor * build_mhc_pre_projection(
         ggml_tensor * x,
         ggml_tensor * fn,
@@ -414,6 +432,14 @@ struct llm_build_context {
         int64_t n_stream,
         float norm_rms_eps,
         bool force_contiguous);
+
+    // Per-layer (PLE) input projection, shared with Gemma4. eps_scale scales the RMS eps.
+    ggml_tensor * build_per_layer_inputs(
+        ggml_tensor * inputs_embeds,
+        ggml_tensor * inp_per_layer,
+        int64_t n_embd_per_layer,
+        int64_t n_layer,
+        float eps_scale);
 
     ggml_tensor * build_deepseek2_tp_attention(
             ggml_cgraph * gf, int il,
@@ -490,6 +516,8 @@ struct llm_build_context {
     ggml_cgraph * build_bailingmoe3();
     ggml_cgraph * build_glm5next();
     ggml_cgraph * build_raon1();
+    ggml_cgraph * build_raon1nano();
+    ggml_cgraph * build_raon1nano_mtp();
     ggml_cgraph * build_xing4();
 
     ggml_cgraph * build_glm5next_mtp();
@@ -508,6 +536,8 @@ struct llm_build_context {
     ggml_cgraph * build_seedoss();
 
     ggml_cgraph * build_laguna();
+
+    ggml_cgraph * build_step5();
 
     ggml_cgraph * build_step35();
 

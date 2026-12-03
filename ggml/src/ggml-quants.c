@@ -1799,7 +1799,7 @@ static inline int nearest_int(float fval) {
     return (i & 0x007fffff) - 0x00400000;
 }
 
-static float make_qx_quants(int n, int nmax, const float * restrict x, int8_t * restrict L, int rmse_type,
+static float make_qx_quants(int n, int nmax, const float * restrict x, int8_t * restrict L, int8_t * restrict Laux, int rmse_type,
         const float * restrict qw) {
     float max = 0;
     float amax = 0;
@@ -1851,15 +1851,13 @@ static float make_qx_quants(int n, int nmax, const float * restrict x, int8_t * 
         for (int i = 0; i < n; ++i) {
             int l = nearest_int(iscale * x[i]);
             l = MAX(-nmax, MIN(nmax-1, l));
+            Laux[i] = l + nmax;
             float w = qw ? qw[i] : rmse_type == 1 ? x[i] * x[i] : rmse_type == 2 ? 1 : rmse_type == 3 ? fabsf(x[i]) : sqrtf(fabsf(x[i]));
             sumlx += w*x[i]*l;
             suml2 += w*l*l;
         }
         if (suml2 > 0 && sumlx*sumlx > best*suml2) {
-            for (int i = 0; i < n; ++i) {
-                int l = nearest_int(iscale * x[i]);
-                L[i] = nmax + MAX(-nmax, MIN(nmax-1, l));
-            }
+            memcpy(L, Laux, n);
             scale = sumlx/suml2; best = scale*sumlx;
             best_sumlx = sumlx; best_suml2 = suml2;
         }
@@ -1868,15 +1866,13 @@ static float make_qx_quants(int n, int nmax, const float * restrict x, int8_t * 
         for (int i = 0; i < n; ++i) {
             int l = nearest_int(iscale * x[i]);
             l = MAX(-nmax, MIN(nmax-1, l));
+            Laux[i] = l + nmax;
             float w = qw ? qw[i] : rmse_type == 1 ? x[i] * x[i] : rmse_type == 2 ? 1 : rmse_type == 3 ? fabsf(x[i]) : sqrtf(fabsf(x[i]));
             sumlx += w*x[i]*l;
             suml2 += w*l*l;
         }
         if (suml2 > 0 && sumlx*sumlx > best*suml2) {
-            for (int i = 0; i < n; ++i) {
-                int l = nearest_int(iscale * x[i]);
-                L[i] = nmax + MAX(-nmax, MIN(nmax-1, l));
-            }
+            memcpy(L, Laux, n);
             scale = sumlx/suml2; best = scale*sumlx;
             best_sumlx = sumlx; best_suml2 = suml2;
         }
@@ -2695,7 +2691,7 @@ static void quantize_row_q3_K_impl(const float * restrict x, block_q3_K * restri
     assert(n_per_row % QK_K == 0);
     const int nb = n_per_row / QK_K;
 
-    int8_t L[QK_K];
+    int8_t L[QK_K], Laux[16];
     float scales[QK_K / 16];
     float weight[16];
     float sw[QK_K / 16];
@@ -2720,13 +2716,13 @@ static void quantize_row_q3_K_impl(const float * restrict x, block_q3_K * restri
             for (int l = 0; l < 16; ++l) sumw += weight[l];
             sw[j] = sumw;
 
-            scales[j] = make_qx_quants(16, 4, x + 16*j, L + 16*j, 1, weight);
+            scales[j] = make_qx_quants(16, 4, x + 16*j, L + 16*j, Laux, 1, weight);
 
         }
 
         memset(y[i].scales, 0, 12);
 
-        float d_block = make_qx_quants(QK_K/16, 32, scales, Ls, 1, sw);
+        float d_block = make_qx_quants(QK_K/16, 32, scales, Ls, Laux, 1, sw);
         for (int j = 0; j < QK_K/16; ++j) {
             int l = Ls[j];
             if (j < 8) {
@@ -3241,7 +3237,7 @@ void quantize_row_q6_K_ref(const float * restrict x, block_q6_K * restrict y, in
     assert(k % QK_K == 0);
     const int64_t nb = k / QK_K;
 
-    int8_t L[QK_K];
+    int8_t L[QK_K], Laux[16];
     float   scales[QK_K/16];
 
     const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q6_K);
@@ -3253,7 +3249,7 @@ void quantize_row_q6_K_ref(const float * restrict x, block_q6_K * restrict y, in
 
         for (int ib = 0; ib < QK_K/16; ++ib) {
 
-            const float scale = make_qx_quants(16, 32, x + 16*ib, L + 16*ib, 1, NULL);
+            const float scale = make_qx_quants(16, 32, x + 16*ib, L + 16*ib, Laux, 1, NULL);
             scales[ib] = scale;
 
             const float abs_scale = fabsf(scale);
@@ -3350,7 +3346,7 @@ static void quantize_row_q6_K_impl(const float * restrict x, block_q6_K * restri
     assert(n_per_row % QK_K == 0);
     const int64_t nb = n_per_row / QK_K;
 
-    int8_t L[QK_K];
+    int8_t L[QK_K], Laux[16];
     float   scales[QK_K/16];
     //float   weights[16];
     const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q6_K);
@@ -3371,9 +3367,9 @@ static void quantize_row_q6_K_impl(const float * restrict x, block_q6_K * restri
                 const float * qw = quant_weights + QK_K*i + 16*ib;
                 //for (int j = 0; j < 16; ++j) weights[j] = qw[j] * sqrtf(sigma2 + x[16*ib + j]*x[16*ib + j]);
                 //scale = make_qx_quants(16, 32, x + 16*ib, L + 16*ib, 1, weights);
-                scale = make_qx_quants(16, 32, x + 16*ib, L + 16*ib, 1, qw);
+                scale = make_qx_quants(16, 32, x + 16*ib, L + 16*ib, Laux, 1, qw);
             } else {
-                scale = make_qx_quants(16, 32, x + 16*ib, L + 16*ib, 1, NULL);
+                scale = make_qx_quants(16, 32, x + 16*ib, L + 16*ib, Laux, 1, NULL);
             }
             scales[ib] = scale;
 
@@ -3458,7 +3454,7 @@ static void quantize_row_q4_0_impl(const float * restrict x, block_q4_0 * restri
     }
 
     float weight[QK4_0];
-    int8_t L[QK4_0];
+    int8_t L[QK4_0], Laux[QK4_0];
 
     float sum_x2 = 0;
     for (int j = 0; j < n_per_row; ++j) sum_x2 += x[j]*x[j];
@@ -3475,7 +3471,7 @@ static void quantize_row_q4_0_impl(const float * restrict x, block_q4_0 * restri
         } else {
             for (int j = 0; j < QK4_0; ++j) weight[j] = xb[j]*xb[j];
         }
-        float d = make_qx_quants(QK4_0, 8, xb, L, 1, weight);
+        float d = make_qx_quants(QK4_0, 8, xb, L, Laux, 1, weight);
         y[ib].d = GGML_FP32_TO_FP16(d * fudge);
         for (int j = 0; j < 16; ++j) {
             y[ib].qs[j] = L[j] | (L[j+16] << 4);
@@ -3592,7 +3588,7 @@ static void quantize_row_q5_0_impl(const float * restrict x, block_q5_0 * restri
     }
 
     float weight[QK5_0];
-    int8_t L[QK5_0];
+    int8_t L[QK5_0], Laux[QK5_0];
 
     float sum_x2 = 0;
     for (int j = 0; j < n_per_row; ++j) sum_x2 += x[j]*x[j];
@@ -3604,7 +3600,7 @@ static void quantize_row_q5_0_impl(const float * restrict x, block_q5_0 * restri
         const float * xb = x + QK5_0 * ib;
         const float * qw = quant_weights + QK5_0 * ib;
         for (int j = 0; j < QK5_0; ++j) weight[j] = qw[j] * sqrtf(sigma2 + xb[j]*xb[j]);
-        float d = make_qx_quants(QK5_0, 16, xb, L, 1, weight);
+        float d = make_qx_quants(QK5_0, 16, xb, L, Laux, 1, weight);
         y[ib].d = GGML_FP32_TO_FP16(d * fudge);
 
         uint32_t qh = 0;
@@ -3699,7 +3695,7 @@ static void quantize_row_q6_0_impl(const float * restrict x, block_q6_0 * restri
     static_assert(QK6_0 == 32, "QK6_0 must be 32");
 
     float weight[QK6_0];
-    int8_t L[QK6_0];
+    int8_t L[QK6_0], Laux[QK6_0];
 
     float sigma2 = 0;
     if (quant_weights) {
@@ -3719,7 +3715,7 @@ static void quantize_row_q6_0_impl(const float * restrict x, block_q6_0 * restri
         } else {
             for (int j = 0; j < QK6_0; ++j) weight[j] = xb[j]*xb[j];
         }
-        float d = make_qx_quants(QK6_0, 32, xb, L, 1, weight);
+        float d = make_qx_quants(QK6_0, 32, xb, L, Laux, 1, weight);
         y[ib].d = GGML_FP32_TO_FP16(d * fudge);
 
         memset(y[ib].qh, 0, QK6_0/4);
@@ -15909,6 +15905,25 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_MXFP4_R8: break;
         case GGML_TYPE_NVFP4: break;
         case GGML_TYPE_NVFP4_KS: break;
+        case GGML_TYPE_F8_E4M3_KS: break;
+        case GGML_TYPE_F8_E4M3_B128:
+            {
+                const uint8_t * q = (const uint8_t *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    float scale;
+                    memcpy(&scale, q, sizeof(scale));
+                    if (!validate_float(scale, i)) {
+                        return false;
+                    }
+                    for (int j = 0; j < 128; ++j) {
+                        if ((q[sizeof(scale) + j] & 0x7f) == 0x7f) {
+                            fprintf(stderr, "ggml_validate_row_data: found nan value at block %zu\n", i);
+                            return false;
+                        }
+                    }
+                    q += ggml_type_size(type);
+                }
+            } break;
         case GGML_TYPE_Q2_0: break;
         case GGML_TYPE_Q6_0: break;
         case GGML_TYPE_IQ2_K: break;
@@ -15960,14 +15975,8 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_Q8_K_R16: break;
         case GGML_TYPE_Q8_KV:    break;
         case GGML_TYPE_BF16_R16: break;
-        case GGML_TYPE_Q4_0_4_4:
-        case GGML_TYPE_Q4_0_4_8:
             {
                 VALIDATE_ROW_DATA_DVEC_F16_IMPL(block_q4_0x4, data, nbytes / sizeof(block_q4_0x4), 4);
-            } break;
-        case GGML_TYPE_Q4_0_8_8:
-            {
-                VALIDATE_ROW_DATA_DVEC_F16_IMPL(block_q4_0x8, data, nbytes / sizeof(block_q4_0x8), 8);
             } break;
 
         case GGML_TYPE_I8:
@@ -16848,4 +16857,174 @@ void ggml_vec_dot_tqp7_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     UNUSED(bx);
     UNUSED(by);
     ggml_vec_dot_tqp_q8_0_impl(n, s, vx, vy, 7);
+}
+
+// Scalar block-scale layouts; other types use the requantize fallback.
+enum block_scale_kind {
+    BLOCK_SCALE_NONE = 0,
+    BLOCK_SCALE_F16_D,
+    BLOCK_SCALE_F16_DM,
+    BLOCK_SCALE_F32_D,
+};
+
+struct block_scale_layout {
+    uint16_t d;
+    uint16_t dm;
+    uint8_t  kind;
+};
+
+static const struct block_scale_layout block_scale_layouts[GGML_TYPE_COUNT] = {
+    [GGML_TYPE_Q4_0]      = { offsetof(block_q4_0,      d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_Q4_1]      = { offsetof(block_q4_1,      d), offsetof(block_q4_1,      m), BLOCK_SCALE_F16_DM },
+    [GGML_TYPE_Q5_0]      = { offsetof(block_q5_0,      d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_Q5_1]      = { offsetof(block_q5_1,      d), offsetof(block_q5_1,      m), BLOCK_SCALE_F16_DM },
+    [GGML_TYPE_Q6_0]      = { offsetof(block_q6_0,      d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_Q8_0]      = { offsetof(block_q8_0,      d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_Q2_K]      = { offsetof(block_q2_K,      d), offsetof(block_q2_K,      dmin), BLOCK_SCALE_F16_DM },
+    [GGML_TYPE_Q3_K]      = { offsetof(block_q3_K,      d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_Q4_K]      = { offsetof(block_q4_K,      d), offsetof(block_q4_K,      dmin), BLOCK_SCALE_F16_DM },
+    [GGML_TYPE_Q5_K]      = { offsetof(block_q5_K,      d), offsetof(block_q5_K,      dmin), BLOCK_SCALE_F16_DM },
+    [GGML_TYPE_Q6_K]      = { offsetof(block_q6_K,      d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_Q8_K]      = { offsetof(block_q8_K,      d), 0, BLOCK_SCALE_F32_D },
+    [GGML_TYPE_Q8_K64]    = { offsetof(block_q8_K64,    d), 0, BLOCK_SCALE_F32_D },
+    [GGML_TYPE_Q8_K128]   = { offsetof(block_q8_K128,   d), 0, BLOCK_SCALE_F32_D },
+    [GGML_TYPE_IQ2_XXS]   = { offsetof(block_iq2_xxs,   d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_IQ2_XS]    = { offsetof(block_iq2_xs,    d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_IQ3_XXS]   = { offsetof(block_iq3_xxs,   d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_IQ1_S]     = { offsetof(block_iq1_s,     d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_IQ4_NL]    = { offsetof(block_iq4_nl,    d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_IQ3_S]     = { offsetof(block_iq3_s,     d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_IQ2_S]     = { offsetof(block_iq2_s,     d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_IQ4_XS]    = { offsetof(block_iq4_xs,    d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_Q1_0_G128] = { offsetof(block_q1_0_g128, d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_Q2_0]      = { offsetof(block_q2_0,      d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_PQ2_0]     = { offsetof(block_pq2_0,     d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_PTQ1_0]    = { offsetof(block_ptq1_0,    d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_TQK6]      = { offsetof(block_tqk6,      d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_TQK7]      = { offsetof(block_tqk7,      d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_TQ2_T]     = { offsetof(block_tq2_t,     d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_TQP5]      = { offsetof(block_tqp5,      d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_TQP6]      = { offsetof(block_tqp6,      d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_TQP7]      = { offsetof(block_tqp7,      d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_IQ2_K]     = { offsetof(block_iq2_k,     d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_IQ3_K]     = { offsetof(block_iq3_k,     d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_IQ4_K]     = { offsetof(block_iq4_k,     d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_IQ5_K]     = { offsetof(block_iq5_k,     d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_IQ6_K]     = { offsetof(block_iq6_k,     d), 0, BLOCK_SCALE_F16_D },
+};
+
+static void scale_f16_at(uint8_t * block, uint16_t off, float scale) {
+    ggml_fp16_t h;
+    memcpy(&h, block + off, sizeof(h));
+    h = ggml_fp32_to_fp16(ggml_fp16_to_fp32(h) * scale);
+    memcpy(block + off, &h, sizeof(h));
+}
+
+static void scale_f32_at(uint8_t * block, uint16_t off, float scale) {
+    float f;
+    memcpy(&f, block + off, sizeof(f));
+    f *= scale;
+    memcpy(block + off, &f, sizeof(f));
+}
+
+static void scale_block(uint8_t * block, const struct block_scale_layout * layout, float scale) {
+    switch (layout->kind) {
+        case BLOCK_SCALE_F16_D:  scale_f16_at(block, layout->d, scale); break;
+        case BLOCK_SCALE_F16_DM: scale_f16_at(block, layout->d, scale);
+                                 scale_f16_at(block, layout->dm, scale); break;
+        case BLOCK_SCALE_F32_D:  scale_f32_at(block, layout->d, scale); break;
+        case BLOCK_SCALE_NONE:
+        default: break;
+    }
+}
+
+bool ggml_type_can_scale_row(enum ggml_type type) {
+    if (type < 0 || type >= GGML_TYPE_COUNT) {
+        return false;
+    }
+    // BitNet/TriLM and MXFP4 have implicit/E8M0 scales; requantizing is lossy.
+    if (type == GGML_TYPE_IQ1_BN || type == GGML_TYPE_IQ2_BN || type == GGML_TYPE_MXFP4) {
+        return false;
+    }
+    // Repacked layouts are folded before repack.
+    const char * name = ggml_type_name(type);
+    if (name && (strstr(name, "_r4") || strstr(name, "_r8") || strstr(name, "_r16") ||
+                 strstr(name, "_x4") || strstr(name, "_x8"))) {
+        return false;
+    }
+    if (ggml_type_scales_exactly(type)) {
+        return true;
+    }
+    const ggml_type_traits_t tr = ggml_internal_get_type_traits(type);
+    return tr.to_float != NULL && tr.from_float != NULL;
+}
+
+bool ggml_type_scales_exactly(enum ggml_type type) {
+    if (type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16) {
+        return true;
+    }
+    if (type < 0 || type >= GGML_TYPE_COUNT) {
+        return false;
+    }
+    return block_scale_layouts[type].kind != BLOCK_SCALE_NONE;
+}
+
+bool ggml_scale_row_inplace(enum ggml_type type, void * row, int64_t ne0, float scale) {
+    if (row == NULL || ne0 <= 0 || !(scale > 0.0f) || !isfinite(scale)) {
+        return false;
+    }
+    if (scale == 1.0f) {
+        return true;
+    }
+    if (type == GGML_TYPE_F32) {
+        float * p = (float *) row;
+        for (int64_t i = 0; i < ne0; ++i) {
+            p[i] *= scale;
+        }
+        return true;
+    }
+    if (type == GGML_TYPE_F16) {
+        ggml_fp16_t * p = (ggml_fp16_t *) row;
+        for (int64_t i = 0; i < ne0; ++i) {
+            p[i] = ggml_fp32_to_fp16(ggml_fp16_to_fp32(p[i]) * scale);
+        }
+        return true;
+    }
+    if (type == GGML_TYPE_BF16) {
+        ggml_bf16_t * p = (ggml_bf16_t *) row;
+        for (int64_t i = 0; i < ne0; ++i) {
+            p[i] = ggml_fp32_to_bf16(ggml_bf16_to_fp32(p[i]) * scale);
+        }
+        return true;
+    }
+
+    const ggml_type_traits_t tr = ggml_internal_get_type_traits(type);
+    if (tr.blck_size <= 0 || tr.type_size == 0 || ne0 % tr.blck_size != 0) {
+        return false;
+    }
+
+    if (block_scale_layouts[type].kind != BLOCK_SCALE_NONE) {
+        const int64_t nblock = ne0 / tr.blck_size;
+        uint8_t * p = (uint8_t *) row;
+        for (int64_t b = 0; b < nblock; ++b) {
+            scale_block(p + b*tr.type_size, &block_scale_layouts[type], scale);
+        }
+        return true;
+    }
+
+    if (tr.to_float == NULL || tr.from_float == NULL) {
+        return false;
+    }
+    ggml_quantize_init(type);
+    float * tmp = (float *) malloc((size_t) ne0 * sizeof(float));
+    if (tmp == NULL) {
+        return false;
+    }
+    tr.to_float(row, tmp, ne0);
+    for (int64_t i = 0; i < ne0; ++i) {
+        tmp[i] *= scale;
+    }
+    tr.from_float(tmp, row, ne0);
+    free(tmp);
+    return true;
 }

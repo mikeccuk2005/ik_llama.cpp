@@ -35,6 +35,7 @@
 
 #include "ggml.h"
 #include "ggml-alloc.h"
+#include "ggml-cpp.h"
 #include "ggml-backend.h"
 
 #include <cmath>
@@ -649,11 +650,20 @@ static uint64_t llama_ubatch_seq_fingerprint(const llama_batch & b, const llm_ar
 }
 
 static inline uint64_t model_state_hash(const llama_context & lctx) {
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+    if (lctx.model.arch == LLM_ARCH_INKLING2_LOOP || lctx.model.arch == LLM_ARCH_LFM2) {
+        const auto & ckpt = lctx.kv_self.ckpt;
+        mix(lctx.dflash.capture != nullptr);
+        mix((uint32_t) ckpt.conv_offset);
+        if (ckpt.conv_offset >= 0) {
+            mix(ckpt.conv_slot);
+        }
+        return h;
+    }
     if (!llm_arch_is_dsv4(lctx.model.arch)) {
         return 0ull;
     }
-    uint64_t h = 1469598103934665603ull;
-    auto mix = [&h](uint64_t v) { h ^= v; h *= 1099511628211ull; };
     auto mix_plan = [&mix] (const llama_context::dsv4_runtime::comp_plan & plan) {
         mix(plan.state_pos.size());
         mix(plan.state_persist_src_idxs.size());
@@ -820,7 +830,7 @@ bool llama_context::update_cache_copies() {
         const int32_t cache_head = kv_self.is_compacted(il) ? (int32_t) kv_self.head_swa : (int32_t) kv_self.head;
         auto kl = (ggml_split_tensor_t *)kv_self.k_l[il]->extra;
         if (kl) {
-            GGML_ASSERT(model.split_mode == LLAMA_SPLIT_MODE_GRAPH || model.split_mode == LLAMA_SPLIT_MODE_ATTN);
+            GGML_ASSERT(model.split_mode == LLAMA_SPLIT_MODE_GRAPH);
             GGML_ASSERT(model.splits.size() > 1);
             auto vl = !kv_self.v_l.empty() && kv_self.v_l[il] ? (ggml_split_tensor_t *)kv_self.v_l[il]->extra : nullptr;
             GGML_ASSERT(kl && (kv_self.v_l.empty() || !kv_self.v_l[il] || vl));
@@ -881,7 +891,7 @@ static std::vector<llama_context *> & llama_all_contexts() {
 llama_context::llama_context(const llama_model & model)
     : model(model) , sampling(llama_n_vocab(&model)) , t_start_us(model.t_start_us) , t_load_us(model.t_load_us) {
     const auto & hparams = model.hparams;
-    if ((model.split_mode == LLAMA_SPLIT_MODE_GRAPH || model.split_mode == LLAMA_SPLIT_MODE_ATTN) && model.splits.size() > 1) {
+    if (model.split_mode == LLAMA_SPLIT_MODE_GRAPH && model.splits.size() > 1) {
         cache_copies.resize(2*model.splits.size()*hparams.n_layer);
     } else {
         cache_copies.resize(2*hparams.n_layer);
@@ -947,10 +957,19 @@ bool llama_context::sched_copy_moe_cache(ggml_backend_t backend, const ggml_tens
     return ctx->moe_cache && ctx->moe_cache->copy(backend, src, dst, graph, phase);
 }
 
+size_t llama_context::sched_copy_moe_cache_expert_range(ggml_backend_t backend, const ggml_tensor * src,
+        ggml_tensor * dst, int32_t first_expert, size_t max_experts, int64_t n_tokens, void * user_data) {
+    auto * ctx = static_cast<llama_context *>(user_data);
+    return ctx->moe_cache ? ctx->moe_cache->copy_expert_range(backend, src, dst, first_expert, max_experts, n_tokens) : 0;
+}
+
 static int llama_openpangu_chunked_graph_nodes(const llama_model & model, const llama_cparams & cparams, int n_tokens, int n_kv);
 
 int llama_context::max_nodes(int n_tokens, int n_kv) const {
     int max_nodes = model.max_nodes(n_tokens);
+    if (model.arch == LLM_ARCH_INKLING2_LOOP && cparams.n_seq_max > 1) {
+        max_nodes += 8 * model.hparams.n_layer * (cparams.n_seq_max - 1);
+    }
     if (llm_arch_is_hybrid(model.arch)) {
         // delta-net hybrid attention (qwen3-next / qwen3.5 / qwen4-exp) builds
         // per-sequence chunk and gated-output tensors, so the graph node budget
@@ -965,6 +984,7 @@ int llama_context::max_nodes(int n_tokens, int n_kv) const {
             fprintf(stderr, "[max_nodes] n_tokens=%d n_seq=%u n_layer=%u model=%d -> %d\n",
                     n_tokens, cparams.n_seq_max, model.hparams.n_layer, (int) model.max_nodes(n_tokens), max_nodes);
         }
+
     }
     max_nodes += llama_openpangu_chunked_graph_nodes(model, cparams, n_tokens, n_kv);
     if (model.arch == LLM_ARCH_MINIMAX_M3 && !kv_self.kr_l.empty()) {
@@ -1052,6 +1072,12 @@ static inline uint32_t llama_kv_k_row_embd(
         uint32_t              il) {
     if (model.arch == LLM_ARCH_OPENPANGU) {
         return hparams.n_lora_kv + hparams.n_rot;
+    }
+    // hybrid arches keep the recurrent state out of the per-token K rows: the conv window has its
+    // own allocation in the k-side slot (see llama_kv_cache_init), so adding n_embd_k_s() here
+    // would size every attention layer's K rows as if they held the whole recurrent state
+    if (llm_arch_is_hybrid(model.arch)) {
+        return hparams.n_embd_k_gqa(il);
     }
     return hparams.n_embd_k_gqa(il) + hparams.n_embd_k_s();
 }
@@ -1360,7 +1386,7 @@ static bool llama_kv_cache_init(
 
     bool split_cache   = false;
     bool replicate_mla = false;
-    if ((model.split_mode == LLAMA_SPLIT_MODE_GRAPH || model.split_mode == LLAMA_SPLIT_MODE_ATTN) && !is_mla_attn && offload && !is_dsv4_k_only) {
+    if (model.split_mode == LLAMA_SPLIT_MODE_GRAPH && !is_mla_attn && offload && !is_dsv4_k_only) {
         cache.split_k_l.reserve(n_layer);
         cache.split_v_l.reserve(n_layer);
         if (llama_model_has_recurrent(&model)) {
@@ -1368,7 +1394,7 @@ static bool llama_kv_cache_init(
         }
         split_cache = true;
     }
-    if ((model.split_mode == LLAMA_SPLIT_MODE_GRAPH || model.split_mode == LLAMA_SPLIT_MODE_ATTN) && is_mla_attn && offload) {
+    if (model.split_mode == LLAMA_SPLIT_MODE_GRAPH && is_mla_attn && offload) {
         cache.replicated_k_l.reserve(n_layer);
         if (llama_model_has_recurrent(&model)) {
             cache.split_s_l.reserve(n_layer);
@@ -1476,6 +1502,12 @@ static bool llama_kv_cache_init(
 
     std::vector<size_t> mem_split(model.splits.size(), 0);
 
+    if ((model.arch == LLM_ARCH_NEMOTRON_H || model.arch == LLM_ARCH_NEMOTRON_H_MOE) && cparams.n_seq_max > 1) {
+        LLAMA_LOG_ERROR("%s: %s keeps one recurrent state per context, so it supports a single sequence "
+                "(n_seq_max = %u). Use one context per sequence.\n",
+                __func__, llama_model_arch_string(&model), cparams.n_seq_max);
+        return false;
+    }
     const uint32_t qnext_state_slots = llama_qwen3next_state_slots(cparams, kv_size);
     if (llm_arch_is_hybrid(model.arch) && qnext_state_slots < std::max<uint32_t>(1, cparams.n_seq_max)) {
         LLAMA_LOG_WARN("%s: reducing qwen3next state slots from %u to %u to fit KV cache size\n",
@@ -1507,6 +1539,32 @@ static bool llama_kv_cache_init(
         ggml_tensor * k = nullptr;
         ggml_tensor * v = nullptr;
         ggml_tensor * s = nullptr;
+        // standard Mamba-2 layout: a rolling conv state exists (LFM2/LFM2MOE are recurrent
+        // too, but their state is the shortconv tail, so they fall through below)
+        if (qnext_recurrent && !hparams.use_qnext_state_layout && hparams.n_embd_k_s() > 0) {
+            // standard Mamba-2 layout (Nemotron-H and friends): the rolling conv state
+            // lives in the k-side slot, the recurrent SSM state in the s slot
+            const uint32_t embd_r = hparams.n_embd_k_s();
+            const uint32_t embd_s = hparams.n_embd_v_s();
+            GGML_ASSERT(embd_r > 0 && embd_s > 0);
+
+            ggml_tensor * kc = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, embd_r, qnext_state_slots);
+            ggml_format_name(kc, "cache_k_l%d", i);
+            cache.k_l.push_back(kc);
+            cache.conv_state_position_strict = true;
+            cache.conv_state_width = embd_r;
+
+            s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, embd_s, qnext_state_slots);
+            ggml_format_name(s, "cache_s_l%d", i);
+            cache.s_l[i] = s;
+
+            if (needs_v_cache && !is_dsv4_k_only && model.arch != LLM_ARCH_OPENPANGU) {
+                cache.v_l.push_back(nullptr);
+            }
+            LLAMA_LOG_DEBUG("=== Created recurrent cache (conv) %s [%ld x %ld], (ssm) %s [%ld x %ld]\n",
+                    kc->name, kc->ne[0], kc->ne[1], s->name, s->ne[0], s->ne[1]);
+            continue;
+        }
         if (qnext_recurrent) {
             // a PLE layer keeps its convolution history in the tail of the same row, so the
             // delta-net slice it opens with keeps the offsets every other layer uses
@@ -1600,7 +1658,11 @@ static bool llama_kv_cache_init(
         else {
             // Qwen 3 MTP layer always need KV cache in the MTP context
             const bool is_mtp_layer = (cparams.mtp_op_type != MTP_OP_NONE && i >= (int)n_mtp_first_layer);
-            if (!hparams.has_kv(i) && !is_mtp_layer) {
+            // Nemotron-H: only the attention layers have KV heads — plain FFN layers
+            // must not get a (zero-width) standard cache
+            const bool nemotron   = model.arch == LLM_ARCH_NEMOTRON_H || model.arch == LLM_ARCH_NEMOTRON_H_MOE;
+            const bool layer_has_kv = hparams.has_kv(i) && (!nemotron || hparams.n_head_kv(i) != 0);
+            if (!layer_has_kv && !is_mtp_layer) {
                 cache.k_l.push_back(nullptr);
                 if (!is_dsv4_k_only) {
                     cache.v_l.push_back(nullptr);
@@ -1649,7 +1711,19 @@ static bool llama_kv_cache_init(
                 k = ggml_new_tensor_2d(ctx, this_type_k, n_embd_head_k, n_head_kv*cache.rows(i));
             } else {
                 k = ggml_new_tensor_2d(ctx, this_type_k, n_embd_head_k, n_head_kv*cache.rows(i));
+                if (!cparams.flash_attn && ggml_is_quantized(this_type_v)) {
+                    LLAMA_LOG_ERROR("%s: V cache quantization requires flash_attn (layer %d)\n", __func__, i);
+                    return false;
+                }
                 v = ggml_new_tensor_1d(ctx, this_type_v, v_ne);
+            }
+
+            if (model.arch == LLM_ARCH_INKLING2_LOOP) {
+                const uint32_t state_width = hparams.inkling_state_width(i);
+                s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state_width, qnext_state_slots);
+                ggml_format_name(s, "cache_s_l%d", i);
+                cache.s_l[i] = s;
+                cache.s_l_direct_seq_cp = true;
             }
 
             // a PLE layer that is not recurrent has no state row to extend, so it gets one
@@ -1918,6 +1992,7 @@ static bool llama_kv_cache_find_slot(
     }
 
     cache.used += n_tokens;
+    cache.used_max = std::max(cache.used_max, cache.head + n_tokens);
 
     return true;
 }
@@ -2080,22 +2155,14 @@ static uint32_t llama_kv_cache_cell_max(const struct llama_kv_cache & cache) {
     return 0;
 }
 
-static uint32_t llama_kv_cache_cell_max(const struct llama_kv_cache & cache, uint32_t pad) {
-    uint32_t last = cache.size;
-    for (uint32_t i = cache.size; i > 0; i -= pad) {
+static uint32_t llama_kv_cache_used_max(struct llama_kv_cache & cache) {
+    for (uint32_t i = cache.used_max; i > 0; --i) {
         const llama_kv_cell & cell = cache.cells[i - 1];
-
         if (cell.pos >= 0 && !cell.is_empty()) {
-            for (uint32_t j = last; j > i; --j) {
-                auto & cell_j = cache.cells[j - 1];
-                if (cell_j.pos >= 0 && !cell_j.is_empty()) return j;
+            return cache.used_max = i;
             }
-            return i;
         }
-        last = i;
-    }
-
-    return 0;
+    return cache.used_max = 0;
 }
 
 bool llama_kv_cache::checkpoint_supported() const {
@@ -2127,6 +2194,7 @@ bool llama_kv_cache::checkpoint_alloc_shadows(llama_ckpt_data ckpt_type, bool co
         ggml_tensor * primary;
         uint32_t      il;
         int           split_idx; // -1 for non-split
+        bool          is_conv;   // k-side row (rolling conv window) instead of the SSM state
     };
 
     std::map<ggml_backend_buffer_type_t, std::vector<tensor_entry>> buft_entries;
@@ -2142,11 +2210,28 @@ bool llama_kv_cache::checkpoint_alloc_shadows(llama_ckpt_data ckpt_type, bool co
             for (int d = 0; d < split_info->n_device; ++d) {
                 if (split_info->splits[d] == nullptr) continue;
                 ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(split_info->splits[d]->buffer);
-                buft_entries[buft].push_back({split_info->splits[d], il, d});
+                buft_entries[buft].push_back({split_info->splits[d], il, d, false});
             }
         } else {
             ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(s_l[il]->buffer);
-            buft_entries[buft].push_back({s_l[il], il, -1});
+            buft_entries[buft].push_back({s_l[il], il, -1, false});
+        }
+    }
+
+    // the standard Mamba-2 layout also keeps the rolling conv window in k_l
+    ckpt.k_l_shadow.assign(n_layer, nullptr);
+    if (!conv_state_position_strict) {
+        // the conv window only lives in k_l in the standard Mamba-2 layout
+        ckpt.k_l_shadow.clear();
+    } else {
+        for (uint32_t il = 0; il < n_layer && il < (uint32_t) k_l.size(); ++il) {
+            // only the recurrent layers' slots hold the conv window; the attention layers' k_l rows
+            // are their K cache and must not be duplicated (that would shadow the whole KV cache)
+            if (k_l[il] == nullptr || k_l[il]->extra != nullptr || k_l[il]->ne[0] != (int64_t) conv_state_width) {
+                continue;
+            }
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(k_l[il]->buffer);
+            buft_entries[buft].push_back({k_l[il], il, -1, true});
         }
     }
 
@@ -2170,7 +2255,9 @@ bool llama_kv_cache::checkpoint_alloc_shadows(llama_ckpt_data ckpt_type, bool co
             } else {
                 shadow = ggml_dup_tensor(ctx, entry.primary);
             }
-            if (entry.split_idx >= 0) {
+            if (entry.is_conv) {
+                ggml_format_name(shadow, "shadow_k_l%d", entry.il);
+            } else if (entry.split_idx >= 0) {
                 ggml_format_name(shadow, "shadow_s_l%d_d%d", entry.il, entry.split_idx);
             } else {
                 ggml_format_name(shadow, "shadow_s_l%d", entry.il);
@@ -2192,7 +2279,9 @@ bool llama_kv_cache::checkpoint_alloc_shadows(llama_ckpt_data ckpt_type, bool co
         ckpt.shadow_bufs.push_back(buf);
 
         for (const auto & entry : entries) {
-            if (entry.split_idx < 0) {
+            if (entry.is_conv) {
+                ckpt.k_l_shadow[entry.il] = entry.primary;
+            } else if (entry.split_idx < 0) {
                 ckpt.s_l_shadow[entry.il] = entry.primary;
             }
         }
@@ -2240,6 +2329,7 @@ bool llama_kv_cache::checkpoint_save(ggml_backend_sched_t sched, llama_ckpt_data
     ckpt.cells_snapshot = cells;
     ckpt.head_snapshot  = head;
     ckpt.used_snapshot  = used;
+    ckpt.used_max_snapshot = used_max;
 
     std::unordered_set<ggml_backend_t> backends_to_sync;
     // a row with no resolvable backend is copied generically, outside any stream;
@@ -2287,6 +2377,21 @@ bool llama_kv_cache::checkpoint_save(ggml_backend_sched_t sched, llama_ckpt_data
         }
     }
 
+    // the rolling conv window (standard Mamba-2 layout) lives in k_l, so shadow it as well
+    for (uint32_t il = 0; il < n_layer && il < (uint32_t) ckpt.k_l_shadow.size(); ++il) {
+        if (ckpt.k_l_shadow[il] == nullptr || il >= (uint32_t) k_l.size() || k_l[il] == nullptr) {
+            continue;
+        }
+        auto src_backend = ggml_backend_sched_get_tensor_backend(sched, k_l[il]);
+        if (src_backend == nullptr) {
+            sync_sched_once();
+            ggml_backend_tensor_copy(k_l[il], ckpt.k_l_shadow[il]);
+        } else {
+            ggml_backend_tensor_copy_async(src_backend, src_backend, k_l[il], ckpt.k_l_shadow[il]);
+            backends_to_sync.insert(src_backend);
+        }
+    }
+
     for (auto backend : backends_to_sync) {
         ggml_backend_synchronize(backend);
     }
@@ -2309,6 +2414,7 @@ bool llama_kv_cache::checkpoint_restore(ggml_backend_sched_t sched, llama_ckpt_d
     cells = ckpt.cells_snapshot;
     head  = ckpt.head_snapshot;
     used  = ckpt.used_snapshot;
+    used_max = ckpt.used_max_snapshot;
 
     std::unordered_set<ggml_backend_t> backends_to_sync;
     // a row with no resolvable backend is copied generically, outside any stream;
@@ -2352,6 +2458,21 @@ bool llama_kv_cache::checkpoint_restore(ggml_backend_sched_t sched, llama_ckpt_d
                 ggml_backend_tensor_copy_async(dst_backend, dst_backend, ckpt.s_l_shadow[il], s_l[il]);
                 backends_to_sync.insert(dst_backend);
             }
+        }
+    }
+
+    for (uint32_t il = 0; il < n_layer && il < (uint32_t) ckpt.k_l_shadow.size(); ++il) {
+        if (ckpt.k_l_shadow[il] == nullptr || il >= (uint32_t) k_l.size() || k_l[il] == nullptr) {
+            continue;
+        }
+        GGML_ASSERT(ggml_nbytes(ckpt.k_l_shadow[il]) == ggml_nbytes(k_l[il]));
+        auto dst_backend = ggml_backend_sched_get_tensor_backend(sched, k_l[il]);
+        if (dst_backend == nullptr) {
+            sync_sched_once();
+            ggml_backend_tensor_copy(ckpt.k_l_shadow[il], k_l[il]);
+        } else {
+            ggml_backend_tensor_copy_async(dst_backend, dst_backend, ckpt.k_l_shadow[il], k_l[il]);
+            backends_to_sync.insert(dst_backend);
         }
     }
 
@@ -2618,7 +2739,18 @@ bool llama_kv_cache::per_step_alloc_ckpt(const llama_model & model, int max_toke
 static void restore_recurrent_cache_tensors(int step, uint32_t slot, ggml_backend_sched_t sched,
         size_t ssm_bytes, size_t conv_bytes,
         ggml_tensor * s_l, ggml_tensor * per_step_ssm, ggml_tensor * per_step_conv,
-        std::unordered_set<ggml_backend_t> & backends_to_sync) {
+        std::unordered_set<ggml_backend_t> & backends_to_sync,
+        std::vector<ggml_host_copy_range> * host_copies) {
+    if (host_copies && s_l->buffer && per_step_ssm->buffer && per_step_conv->buffer &&
+        ggml_backend_buffer_is_host(s_l->buffer) && ggml_backend_buffer_is_host(per_step_ssm->buffer) &&
+        ggml_backend_buffer_is_host(per_step_conv->buffer)) {
+        const size_t slot_off = slot * s_l->nb[1];
+        host_copies->push_back({ (char *) s_l->data + slot_off + conv_bytes,
+                                 (const char *) per_step_ssm->data + (size_t) step * ssm_bytes, ssm_bytes });
+        host_copies->push_back({ (char *) s_l->data + slot_off,
+                                 (const char *) per_step_conv->data + (size_t) step * conv_bytes, conv_bytes });
+        return;
+    }
     auto dst_backend = ggml_backend_sched_get_tensor_backend(sched, s_l);
     auto dst = *s_l;
     const size_t slot_off = slot * dst.nb[1];
@@ -2647,6 +2779,8 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
     }
 
     std::unordered_set<ggml_backend_t> backends_to_sync;
+    // host-resident states are collected and copied at once, in parallel, after the loop
+    std::vector<ggml_host_copy_range> host_copies;
     const uint32_t n_layer = (uint32_t) s_l.size();
 
     for (uint32_t il = 0; il < n_layer; ++il) {
@@ -2696,7 +2830,7 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
                 (size_t) ckpt.per_step_max_allocated * sizeof(float);
             restore_recurrent_cache_tensors(step, slot, sched, ssm_bytes, conv_bytes,
                 s_l[il], per_step_ssm.front(), per_step_conv.front(),
-                backends_to_sync);
+                backends_to_sync, &host_copies);
         } else {
             auto split_sl = (const ggml_split_tensor_t *) s_l[il]->extra;
             for (int id = 0; id < split_sl->n_device; ++id) {
@@ -2710,7 +2844,7 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
                     (size_t) ckpt.per_step_max_allocated * sizeof(float);
                 restore_recurrent_cache_tensors(step, slot, sched, ssm_bytes, conv_bytes,
                     split_sl->splits[id], (ggml_tensor *) per_step_ssm_tensor,
-                    (ggml_tensor *) per_step_conv_tensor, backends_to_sync);
+                    (ggml_tensor *) per_step_conv_tensor, backends_to_sync, nullptr);
             }
         }
     }
@@ -2718,6 +2852,15 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
     // TODO: do we need to synchronize here?
     for (auto backend : backends_to_sync) {
         ggml_backend_synchronize(backend);
+    }
+
+    size_t host_bytes = 0;
+    for (const auto & c : host_copies) host_bytes += c.bytes;
+    if (host_bytes >= (1u << 20) && ggml_parallel_host_copy(host_copies.data(), (int) host_copies.size())) {
+        host_copies.clear();
+    }
+    for (const auto & c : host_copies) {
+        memcpy(c.dst, c.src, c.bytes);
     }
 
     return true;
@@ -2732,6 +2875,7 @@ static void llama_kv_cache_clear(struct llama_kv_cache & cache) {
     }
     cache.head = 0;
     cache.used = 0;
+    llama_kv_cache_used_max(cache);
     cache.cells_disordered = false;
     cache.head_swa     = cache.sink_rows;
     cache.pos_base_swa = 0;
@@ -2837,6 +2981,8 @@ static bool llama_kv_cache_seq_rm(
     // If we freed up a slot, set head to it so searching can start there.
     if (new_head != cache.size && new_head < cache.head) cache.head = new_head;
 
+    llama_kv_cache_used_max(cache);
+
     if (compact_apply) {
         cache.head_swa     = compact_head;
         cache.pos_base_swa = compact_base;
@@ -2878,7 +3024,7 @@ static void llama_kv_cache_seq_cp(
     }
 
     const bool has_qnext_state = llama_kv_has_qnext_state_storage(cache);
-    if (has_qnext_state &&
+    if (has_qnext_state && !cache.s_l_direct_seq_cp &&
             llama_kv_qnext_seq_id_in_range(cache, seq_id_dst) &&
             llama_kv_qnext_seq_id_in_range(cache, seq_id_src) &&
             (uint32_t) seq_id_dst < cache.size &&
@@ -2924,6 +3070,8 @@ static void llama_kv_cache_seq_keep(struct llama_kv_cache & cache, llama_seq_id 
 
     // If we freed up a slot, set head to it so searching can start there.
     if (new_head != cache.size && new_head < cache.head) cache.head = new_head;
+
+    llama_kv_cache_used_max(cache);
 }
 
 static void llama_kv_cache_seq_add(
@@ -2936,6 +3084,11 @@ static void llama_kv_cache_seq_add(
     // re-positioned: rope is baked into the cached k_pe rows and the side state is keyed
     // by absolute position. Fail loudly instead of corrupting.
     GGML_ASSERT(!cache.s_l_position_strict && "K-shift/context shift is not supported for this model's position-indexed KV cache");
+    // a recurrent layer keeps an absolute-position history (conv window + SSM state) that a
+    // cell shift cannot move; the common/server layers already refuse this, so only the raw C
+    // API can get here
+    GGML_ASSERT(!cache.conv_state_position_strict &&
+            "K-shift/context shift is not supported for the Mamba-2 recurrent state");
     // a compacted layer holds window rows rather than one row per context cell, so the cells this
     // would re-position do not describe it
     GGML_ASSERT(!cache.any_compacted() && "K-shift/context shift is not supported for a compacted KV cache (--swa-compress)");
@@ -2981,6 +3134,8 @@ static void llama_kv_cache_seq_add(
     // If we freed up a slot, set head to it so searching can start there.
     // Otherwise we just start the next search from the beginning.
     cache.head = new_head != cache.size ? new_head : 0;
+
+    llama_kv_cache_used_max(cache);
 }
 
 static void llama_kv_cache_seq_div(
@@ -3073,6 +3228,9 @@ static void llama_kv_cache_defrag(struct llama_kv_cache & cache) {
 void llm_load_arch(llama_model_loader & ml, llama_model & model) {
     model.arch = ml.get_arch();
     if (model.arch == LLM_ARCH_UNKNOWN) {
+        if (ml.get_arch_name() == "inkling2") {
+            throw std::runtime_error("non-loop inkling2 is unsupported: missing inkling2.loop.core_start for Inkling 2 Mini");
+        }
         throw std::runtime_error("unknown model architecture: '" + ml.get_arch_name() + "'");
     }
 }
@@ -3542,9 +3700,7 @@ static void llm_prepare_mla(llama_model & model, int mla) {
 
             // Per-head split wk_b/wv_b under -sm graph/attn so each rank's batched matmul
             // reads only its share of heads (split_dim=2), mirroring prepare_split_tensors.
-            const bool tp_replicate =
-                (model.split_mode == LLAMA_SPLIT_MODE_GRAPH || model.split_mode == LLAMA_SPLIT_MODE_ATTN)
-                && l.wo && l.wo->extra;
+            const bool tp_replicate = model.split_mode == LLAMA_SPLIT_MODE_GRAPH && l.wo && l.wo->extra;
 
             auto materialize = [&](ggml_tensor * source,
                                    std::shared_ptr<ggml_tensor> & computed,
@@ -3662,7 +3818,7 @@ static void llm_prepare_mla(llama_model & model, int mla) {
             // with the wk_b synthesis above and skipping it breaks absorb on some
             // quant combinations. Second pass below gates the mla=1 saving for
             // GGUFs that ship wk_b directly.
-            if (model.split_mode == LLAMA_SPLIT_MODE_GRAPH || model.split_mode == LLAMA_SPLIT_MODE_ATTN) {
+            if (model.split_mode == LLAMA_SPLIT_MODE_GRAPH) {
                 ggml_graph_clear(graph);
                 auto wk_b_pp = ggml_cast(ctx, wk_b_f32, new_type);
                 wk_b_pp->data = (char *)wk_b->data + ggml_nbytes(wk_b);
@@ -3708,7 +3864,7 @@ static void llm_prepare_mla(llama_model & model, int mla) {
     // Second pass: for layers where wk_b came from the GGUF directly, produce
     // wk_b_pp here. Only under -sm graph/attn AND mla > 1; mla=1 skips pp_opt.
     int n_computed = 0;
-    if ((model.split_mode == LLAMA_SPLIT_MODE_GRAPH || model.split_mode == LLAMA_SPLIT_MODE_ATTN) && mla > 1) {
+    if (model.split_mode == LLAMA_SPLIT_MODE_GRAPH && mla > 1) {
         int n_pp_to_compute = 0;
         for (auto & l : model.layers) {
             if (l.wk_b && !l.wk_b_pp) ++n_pp_to_compute;
@@ -3908,14 +4064,18 @@ static void llm_prepare_mla(llama_model & model, int mla) {
     // preparation of wkv_b impossible. It also has the benefit that wkv_b will get automatically
     // run-time repacked if the rtr option is set.
     //
-    const int32_t n_head        = hparams.n_head(0);
     std::vector<uint8_t> work_data;
     LLAMA_LOG_INFO("============ %s: need to compute %d wkv_b tensors\n", __func__, n_to_compute);
+    // only require uniform head counts among the expanded layers
+    int32_t n_head = -1;
     for (int il = 1; il < n_layer; ++il) {
-        // Somehow the number of heads is being defined as being per layer. Not sure why this is the
-        // case, but for now we do not support strange models that have different numbers of heads
-        // in different model layers.
-        if ((int)hparams.n_head(il) != n_head) throw std::runtime_error("Unsupported configuration");
+        const auto & l = model.layers[il];
+        if (l.wkv_b || !l.wk_b || !l.wv_b) continue;
+        if (n_head < 0) {
+            n_head = (int32_t) hparams.n_head(il);
+        } else if ((int32_t) hparams.n_head(il) != n_head) {
+            throw std::runtime_error("Unsupported configuration");
+        }
     }
 
     size_t context_size = ggml_tensor_overhead()*16*n_layer;
@@ -4432,6 +4592,7 @@ static bool is_model_split_supported(const llama_model & model) {
         LLM_ARCH_QWEN3,
         LLM_ARCH_QWEN3VL,
         LLM_ARCH_HUNYUAN_MOE,
+        LLM_ARCH_HY_V3,
         LLM_ARCH_OPENAI_MOE,
         LLM_ARCH_ERNIE4_5_MOE,
         LLM_ARCH_MINIMAX_M2,
@@ -4479,6 +4640,13 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
     // looped models have one KV slot per logical layer
     const double kv_loops = model.hparams.n_layer_all > (uint32_t) n_layer
         ? double(model.hparams.n_layer_all) / n_layer : 1.0;
+    std::vector<int> inkling_visits;
+    if (model.arch == LLM_ARCH_INKLING2_LOOP) {
+        inkling_visits.resize(n_layer);
+        for (uint32_t il = 0; il < model.hparams.n_layer_all; ++il) {
+            ++inkling_visits[model.hparams.phys_layer(il)];
+        }
+    }
     std::vector<double> result(n_layer+1, 0);
     std::vector<double> compute(n_layer+1, 0);
     struct mla_tensors {
@@ -4498,6 +4666,7 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
     size_t ow_size = 0;
     size_t embd_size = 0;
     size_t output_misc_size = 0;
+    size_t mtp_size = 0;
     int gemma4_rope_layer = -1;
 
     if (model.arch == LLM_ARCH_GEMMA4) {
@@ -4532,7 +4701,7 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
             ow_size += size;
             continue;
         }
-        if (model.arch == LLM_ARCH_GEMMA4) {
+        if (model.arch == LLM_ARCH_GEMMA4 || model.arch == LLM_ARCH_RAON1_NANO) {
             if (name == "per_layer_token_embd.weight" ||
                 name == "per_layer_model_proj.weight" ||
                 name == "per_layer_proj_norm.weight") {
@@ -4565,6 +4734,11 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
             output_misc_size += size;
             continue;
         }
+        if (model.arch == LLM_ARCH_INKLING2_LOOP && (name == "output_res_query.weight" ||
+                name == "loop_res_query.weight" || name == "loop_kv_res_query.weight")) {
+            output_misc_size += size;
+            continue;
+        }
         auto pos = name.find("blk.");
         if (pos != 0) {
             LLAMA_LOG_WARN("Oops: tensor with strange name %s\n", name.c_str());
@@ -4579,8 +4753,22 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
         auto layer_string = name.substr(pos, pos1-pos);
         std::istringstream str(layer_string);
         int il; str >> il;
+        const int stored = il;
         if (str.fail()) {
             LLAMA_LOG_WARN("Oops: failed to read layer index from %s for tensor %s\n", layer_string.c_str(), name.c_str());
+        }
+        if (model.hparams.loop_tail_sparse) {
+            if (il >= (int) model.hparams.n_layer_all) {
+                // MTP block, accounted with the output layer
+                if (model.mtp) {
+                    mtp_size += size;
+                }
+                continue;
+            }
+            if (il >= (int) model.hparams.loop_end) {
+                // sparse tail: map the stored block to its physical slot
+                il -= (model.hparams.loop_end - model.hparams.loop_start) * (model.hparams.n_loops - 1);
+            }
         }
         if (il < 0 || il >= model.hparams.n_layer) {
             LLAMA_LOG_WARN("Oops: strange layer index %d for tensor %s\n", il, name.c_str());
@@ -4614,9 +4802,11 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
             }
         }
         if (!is_mla) {
-            auto ttype = llm_tensor_type(model.arch, name, il);
+            auto ttype = llm_tensor_type(model.arch, name, stored);
             if (ttype == LLM_TENSOR_UNKNOWN) {
+                if (model.arch != LLM_ARCH_INKLING2_LOOP || name.find(".loop_") == std::string::npos) {
                 LLAMA_LOG_WARN("Oops: got unknown for tensor %s\n", name.c_str());
+                }
                 continue;
             }
             if (ttype == LLM_TENSOR_FFN_GATE_UP_EXPS || ttype == LLM_TENSOR_FFN_GATE_EXPS || ttype == LLM_TENSOR_FFN_UP_EXPS || ttype == LLM_TENSOR_FFN_DOWN_EXPS) {
@@ -4696,11 +4886,12 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
         }
     }
     if (!ow_size) ow_size = embd_size;
-    result[n_layer] = ow_size + output_misc_size;
+    result[n_layer] = ow_size + output_misc_size + mtp_size;
     LLAMA_LOG_INFO("------------------- Layer sizes:\n");
     double tot_model = 0, tot_cache = 0, max_compute = 0;
     for (int il = 0; il < n_layer; ++il) {
-        auto kv_size = kv_loops * model.cache_size(il, cache_type_k, cache_type_v, idx_type_k, max_ctx_size, mla_attn, n_seq_max, flash_attn,
+        const double kv_visits = model.arch == LLM_ARCH_INKLING2_LOOP ? inkling_visits[il] : kv_loops;
+        auto kv_size = kv_visits * model.cache_size(il, cache_type_k, cache_type_v, idx_type_k, max_ctx_size, mla_attn, n_seq_max, flash_attn,
                                         swa_compress, (uint32_t) n_ubatch);
         LLAMA_LOG_INFO("Layer %2d: %9.2f, %9.2f, %9.2f   %9.2f  MiB\n", il, result[il]/1024./1024., kv_size/1024./1024., (result[il] + kv_size)/1024./1024., compute[il]/1024./1024.);
         max_compute = std::max(max_compute, compute[il]);
@@ -4769,7 +4960,7 @@ static bool llm_load_tensors(
         }
     }
 
-    if (split_mode == LLAMA_SPLIT_MODE_GRAPH || split_mode == LLAMA_SPLIT_MODE_ATTN) {
+    if (split_mode == LLAMA_SPLIT_MODE_GRAPH) {
         const bool unsupported_gemma_split = model.arch == LLM_ARCH_GEMMA4 && hparams.n_embd_per_layer > 0;
 
         if (unsupported_gemma_split) {
@@ -4802,7 +4993,7 @@ static bool llm_load_tensors(
             }
         }
     }
-    if ((split_mode == LLAMA_SPLIT_MODE_GRAPH || split_mode == LLAMA_SPLIT_MODE_ATTN) &&
+    if (split_mode == LLAMA_SPLIT_MODE_GRAPH &&
         (model.arch == LLM_ARCH_GEMMA4_MTP || model.arch == LLM_ARCH_GEMMA4_ASSISTANT)) {
         auto & all_models = llama_all_loaded_models();
         bool has_target_gemma = false;
@@ -4921,7 +5112,7 @@ static bool llm_load_tensors(
     }
 
     int device_count = model.splits.size();
-    if (device_count < 2 && (model.split_mode == LLAMA_SPLIT_MODE_ATTN || model.split_mode == LLAMA_SPLIT_MODE_GRAPH)) {
+    if (device_count < 2 && model.split_mode == LLAMA_SPLIT_MODE_GRAPH) {
         throw std::runtime_error("It is not possible to use split mode 'graph' with less than 2 devices");
     }
     if (fit && device_count > 1) {
@@ -4939,7 +5130,6 @@ static bool llm_load_tensors(
     }
 
     model.default_layer_device = std::vector<int32_t>(hparams.n_layer+1, device_count-1);
-    int act_gpu_layers = std::min(n_gpu_layers, (int)n_layer + 1);
     std::vector<llama_model_tensor_buft_override> overrides;
     // device_count comes from model.splits (at least 1), but device_mem below is sized by
     // model.devices, which is empty on a CPU-only run of a CUDA build (no GPU present or
@@ -5020,7 +5210,7 @@ static bool llm_load_tensors(
         if (fit && required_mem > available_mem) {
             auto buft = ggml_backend_cpu_buffer_type();
             if (has_experts) {
-            if (model.split_mode == LLAMA_SPLIT_MODE_GRAPH || model.split_mode == LLAMA_SPLIT_MODE_ATTN) {
+            if (model.split_mode == LLAMA_SPLIT_MODE_GRAPH) {
                 auto cur_mem = required_mem;
                 int n_override = 0;
                 for (int il = 0; il < n_layer; ++il) {
@@ -5192,7 +5382,7 @@ static bool llm_load_tensors(
         }
     } else {
         ggml_backend_buffer_type_t split_buft;
-        if ((split_mode == LLAMA_SPLIT_MODE_GRAPH || split_mode == LLAMA_SPLIT_MODE_ATTN) && model.splits.size() > 1) {
+        if (split_mode == LLAMA_SPLIT_MODE_GRAPH && model.splits.size() > 1) {
             split_buft = llama_default_buffer_type_split(model, model.devices[main_gpu]);
             model.split_buft = split_buft;
         } else {
@@ -5202,15 +5392,8 @@ static bool llm_load_tensors(
         // assign the repeating layers
         for (int i = i_gpu_start; i < n_layer; ++i) {
             auto buft_layer = llama_default_buffer_type_offload(model, model.devices[model.default_layer_device[i]]);
-            if (split_mode == LLAMA_SPLIT_MODE_ATTN) {
-                int layer_gpu = std::upper_bound(model.splits.begin(), model.splits.begin() + device_count,
-                        float(i - i_gpu_start)/act_gpu_layers) - model.splits.begin();
-                model.buft_layer[i] = { split_buft, llama_default_buffer_type_offload(model, model.devices[layer_gpu]) };
-                LLAMA_LOG_INFO("Layer %d: assigning buft_layer to GPU %d\n", i, layer_gpu);
-            } else {
                 model.buft_layer[i] = { split_buft, buft_layer };
             }
-        }
         // assign the output layer
         if (n_gpu_layers > n_layer) {
             model.buft_output = {
@@ -5629,8 +5812,7 @@ static bool llm_load_tensors(
 
     if (model.is_mla_model()) {
         // -sm graph/attn needs wk_b->extra populated; run prepare even under dry-run.
-        const bool graph_mode = (model.split_mode == LLAMA_SPLIT_MODE_GRAPH ||
-                                 model.split_mode == LLAMA_SPLIT_MODE_ATTN);
+        const bool graph_mode = model.split_mode == LLAMA_SPLIT_MODE_GRAPH;
         if (!dry_run || graph_mode) {
             llm_prepare_mla(model, mla_attn);
         }
@@ -5792,7 +5974,7 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
                 params.repack_tensors, params.use_thp, params.merge_qkv, params.merge_up_gate_exps,
                 params.defer_experts,
                 params.kv_overrides, params.tensor_buft_overrides,
-                params.ngram_file ? params.ngram_file : "", params.nvfp4_precision);
+                params.ngram_file ? params.ngram_file : "", params.nvfp4_precision, params.fp8_precision);
 
         model.hparams.vocab_only = params.vocab_only;
 
@@ -5880,6 +6062,7 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
             throw std::runtime_error("MTP companion GGUF cannot be used as the target model, pass it with -md/--draft");
         }
 
+        model.fp8_w8a8 = ml.fp8_w8a8;
         // ---- populate reload registry ONLY when hot-swap is requested ----
         if (std::getenv("LLAMA_HOTSWAP_ENABLED") != nullptr) {
             model.reload = std::make_unique<reload_info>(ml);
@@ -6271,7 +6454,7 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         int32_t * dst_win_blk   = (int32_t *) qsa.win_blocks->data;
         int32_t * dst_win_cells = (int32_t *) qsa.win_cells->data;
         int32_t * dst_win_pos   = (int32_t *) qsa.win_pos->data;
-        float   * dst_bias      = (float   *) qsa.bias->data;
+        ggml_half * dst_bias    = (ggml_half *) qsa.bias->data;
 
         // the fused indexer op takes a per-head weight; this architecture sums the heads plain
         if (qsa.head_w) {
@@ -6358,25 +6541,34 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
 
         // KQ_mask already carries causality, so this holds only the per-block part: -inf for an
         // unpoolable block, a boost for the incomplete block the query sits in
+        const ggml_half h_boost = ggml_fp32_to_fp16(65504.f);
+        const ggml_half h_inf   = ggml_fp32_to_fp16(-INFINITY);
+        const ggml_half h_zero  = ggml_fp32_to_fp16(0.0f);
+        std::vector<ggml_half> base_bias(n_kv);
+        for (int32_t j = 0; j < n_kv; ++j) {
+            base_bias[j] = blk_of[j] < 0 ? h_inf : h_zero;
+        }
         auto fill_bias = [&](int32_t i0, int32_t i1) {
             for (int32_t i = i0; i < i1; ++i) {
                 // n_kv times n_tokens reaches 2^31 at the model's full context, so index wide
-                float * cur_bias = dst_bias + (size_t) i*n_kv;
+                ggml_half * cur_bias = dst_bias + (size_t) i*n_kv;
 
                 if (i >= batch.n_tokens) {
-                    std::fill(cur_bias, cur_bias + n_kv, 0.0f);
+                    std::fill(cur_bias, cur_bias + n_kv, h_zero);
                     continue;
                 }
 
                 const llama_pos q          = batch.pos[i];
                 const llama_pos tail_start = (q + 1)/r*r;
 
+                const llama_pos * pos_j  = cell_pos.data();
+                const ggml_half * base_j = base_bias.data();
                 for (int32_t j = 0; j < n_kv; ++j) {
-                    const llama_pos p = cell_pos[j];
+                    const llama_pos p = pos_j[j];
 
                     // finite, so it can never meet a -inf and produce a nan
-                    cur_bias[j] = (p >= tail_start && p <= q) ? 65504.f // max. fp16 value in case math is done with fp16 precision
-                                : (blk_of[j] < 0 ? -INFINITY : 0.0f);
+                    cur_bias[j] = (p >= tail_start && p <= q) ? h_boost // max. fp16 value in case math is done with fp16 precision
+                                : base_j[j];
                 }
             }
         };
@@ -6489,6 +6681,49 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
 #endif
     }
 
+    if (lctx.model.arch == LLM_ARCH_INKLING2_LOOP) {
+        const auto & cache = lctx.kv_self;
+        const int extent = hparams.inkling_relative_extent_max();
+        if (cparams.flash_attn) {
+            ggml_backend_tensor_set(lctx.inp_pos_q, batch.pos, 0, batch.n_tokens * sizeof(llama_pos));
+        }
+        auto fill_positions = [&](ggml_tensor * input, bool compact) {
+            if (!input) {
+                return;
+            }
+            const int width = input->ne[0];
+            auto * data = (int32_t *) input->data;
+            GGML_ASSERT(ggml_backend_buffer_is_host(input->buffer));
+            auto key_position = [&](int row) {
+                return compact ? cache.pos_base_swa + (llama_pos) lctx.swa_window_view.win_off + row - (llama_pos) cache.sink_rows
+                               : cache.cells[row].pos;
+            };
+            if (cparams.flash_attn) {
+                for (int c = 0; c < width; ++c) {
+                    data[c] = key_position(c);
+                }
+            } else {
+                for (int t = 0; t < batch.n_tokens; ++t) {
+                    for (int c = 0; c < width; ++c) {
+                        const llama_pos key_pos = key_position(c);
+                        const int distance = key_pos >= 0 ? batch.pos[t] - key_pos : extent;
+                        data[(size_t) t * width + c] = distance >= 0 && distance < extent ? distance : extent;
+                    }
+                }
+            }
+        };
+        fill_positions(cparams.flash_attn ? lctx.inp_pos_k : lctx.inp_rel_pos, false);
+        fill_positions(cparams.flash_attn ? lctx.inp_pos_k_swa : lctx.inp_rel_pos_swa, true);
+        if (lctx.inp_scale) {
+            lctx.scale_data.resize(batch.n_tokens);
+            for (int t = 0; t < batch.n_tokens; ++t) {
+                const float ratio = (batch.pos[t] + 1.0f) / hparams.n_log_scale_floor;
+                lctx.scale_data[t] = 1.0f + hparams.f_log_scale_alpha * std::log(std::max(ratio, 1.0f));
+            }
+            ggml_backend_tensor_set(lctx.inp_scale, lctx.scale_data.data(), 0, batch.n_tokens * sizeof(float));
+        }
+    }
+
     if (lctx.inp_mtp_carry) {
         const size_t n_floats = (size_t) ggml_nelements(lctx.inp_mtp_carry);
         if (lctx.mtp_carry_pending) {
@@ -6522,6 +6757,25 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         auto tim2 = ggml_time_us();
         printf("set_inputs(scale): %d us\n", int(tim2-tim1));
 #endif
+    }
+
+    if (lctx.inp_reasoning_effort) {
+        GGML_ASSERT(ggml_nelements(lctx.inp_reasoning_effort) >= batch.n_tokens);
+        auto & data = lctx.reasoning_effort_data;
+        data.resize(batch.n_tokens);
+
+        for (int64_t j = 0; j < batch.n_tokens; ++j) {
+            float alpha = lctx.model.reasoning_effort_default_alpha;
+            if (batch.seq_id && batch.seq_id[j]) {
+                auto it = lctx.reasoning_effort_by_seq.find(batch.seq_id[j][0]);
+                if (it != lctx.reasoning_effort_by_seq.end()) {
+                    alpha = it->second;
+                }
+            }
+            data[j] = alpha;
+        }
+        ggml_backend_tensor_set(lctx.inp_reasoning_effort, data.data(), 0,
+                data.size() * sizeof(float));
     }
 
     if (hparams.causal_attn || cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
@@ -6780,10 +7034,55 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                     }
                 };
                 std::vector<std::thread> workers(n_thread-1);
+                auto run = [](std::vector<std::thread> & workers, auto && fn) {
                 int it = 0;
-                for (auto& w : workers) w = std::thread(compute, it++);
-                compute(it);
+                    for (auto& w : workers) w = std::thread(fn, it++);
+                    fn(it);
                 for (auto& w : workers) w.join();
+                };
+                if (!hparams.use_alibi && cparams.flash_attn && data_f16 && !data_swa_f16) {
+                    std::vector<llama_seq_id> seqs;
+                    std::vector<int32_t> tok_seq(n_tokens);
+                    for (int j = 0; j < n_tokens; ++j) {
+                        const llama_seq_id s = batch.seq_id[j][0];
+                        auto f = std::find(seqs.begin(), seqs.end(), s);
+                        tok_seq[j] = int32_t(f - seqs.begin());
+                        if (f == seqs.end()) {
+                            seqs.push_back(s);
+                        }
+                    }
+                    const llama_pos p_none = std::numeric_limits<llama_pos>::max();
+                    std::vector<llama_pos> vis(seqs.size()*n_kv);
+                    auto fill_vis = [&](int ith) {
+                        const int64_t first = int64_t(ith)*npt;
+                        const int64_t last  = std::min(n_kv, first + npt);
+                        for (size_t s = 0; s < seqs.size(); ++s) {
+                            llama_pos * v = vis.data() + s*n_kv;
+                            for (int64_t i = first; i < last; ++i) {
+                                const auto & cell = mask_kv_self.cells[i];
+                                v[i] = cell.has_seq_id(seqs[s]) ? cell.pos : p_none;
+                            }
+                        }
+                    };
+                    const int tpt = (n_tokens + n_thread - 1)/n_thread;
+                    auto fill_rows = [&](int ith) {
+                        const ggml_half h_inf  = ggml_fp32_to_fp16(-INFINITY);
+                        const ggml_half h_zero = ggml_fp32_to_fp16(0.f);
+                        const int j1 = std::min(int(n_tokens), (ith + 1)*tpt);
+                        for (int j = ith*tpt; j < j1; ++j) {
+                            const llama_pos pos = batch.pos[j];
+                            const llama_pos * v = vis.data() + size_t(tok_seq[j])*n_kv;
+                            ggml_half * dst = data_f16 + int64_t(j)*n_kv;
+                            for (int64_t i = 0; i < n_kv; ++i) {
+                                dst[i] = v[i] > pos ? h_inf : h_zero;
+                            }
+                        }
+                    };
+                    run(workers, fill_vis);
+                    run(workers, fill_rows);
+                } else {
+                    run(workers, compute);
+                }
                 int64_t n_tokens_padded = GGML_PAD(n_tokens, GGML_KQ_MASK_PAD);
                 if (n_tokens_padded > n_tokens) {
                     if (data) {
@@ -6924,9 +7223,10 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
             // the flash-attn mask is allocated as [n_kv, n_tokens_pad] and must be filled
             // using KV cache cell metadata — not batch-token indices — because image tokens
             // occupy cells starting at n_past, not at cell 0.
-            // swa_full_non_causal: in a non-causal (image) span the window only clips
-            // cells older than the span; in-span cells attend fully. Track each span start.
-            const bool swa_skip_window = hparams.swa_full_non_causal && !cparams.causal_attn;
+            // non-causal image span: bidirectional; DSV4 keeps its own span handling
+            const bool non_causal       = !cparams.causal_attn;
+            const bool bidirectional    = non_causal && !hparams.swa_full_non_causal;
+            const bool swa_skip_window  = non_causal && hparams.swa_full_non_causal;
             std::unordered_map<llama_seq_id, llama_pos> ubatch_span_min;
             if (swa_skip_window) {
                 for (int j = 0; j < n_tokens; ++j) {
@@ -6958,6 +7258,8 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                 const int64_t win_off = built.win_off;
                 const bool      compacted    = built.compacted;
                 const int64_t   row_base     = mask_kv_self.sink_rows;
+                const int64_t   row_end      = mask_kv_self.head_swa +
+                    (&mask_kv_self == &kv_self ? n_tokens : 0);
                 const llama_pos pos_base     = mask_kv_self.pos_base_swa;
                 for (int j = 0; j < n_tokens; ++j) {
                     const llama_pos    pos    = batch.pos[j];
@@ -6969,9 +7271,9 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                         const llama_pos cell_pos = compacted
                             ? pos_base + (llama_pos) (i - row_base) : mask_kv_self.cells[i].pos;
                         const bool in_seq = compacted
-                            ? cell_pos >= pos_base : mask_kv_self.cells[i].has_seq_id(seq_id);
+                            ? cell_pos >= pos_base && i < row_end : mask_kv_self.cells[i].has_seq_id(seq_id);
                         float f;
-                        if (!in_seq || cell_pos > pos) {
+                        if (!in_seq || (!bidirectional && cell_pos > pos)) {
                             f = -INFINITY;
                         } else {
                             f = hparams.use_alibi ? -std::abs(cell_pos - pos) : 0.0f;
@@ -6984,7 +7286,6 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                                     f = -INFINITY;
                                 }
                             } else if (pos - cell_pos >= (int32_t) built.window) {
-                                // swa_full_non_causal: skip the window for in-span cells
                                 if (!(span_min_set && cell_pos >= span_min)) {
                                     f = -INFINITY;
                                 }
@@ -7264,6 +7565,18 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         }
     }
 
+    if (lctx.inp_ssm_ids) {
+        // Mamba-2 / Nemotron-H: ids[i] is the source state slot of output sequence i.
+        // The recurrent state cache has exactly one slot (single-sequence path).
+        GGML_ASSERT(ggml_backend_buffer_is_host(lctx.inp_ssm_ids->buffer));
+        int32_t * data = (int32_t *) lctx.inp_ssm_ids->data;
+        const int64_t n_seqs = lctx.inp_ssm_ids->ne[0];
+
+        for (int64_t s = 0; s < n_seqs; ++s) {
+            data[s] = (int32_t) s;
+        }
+    }
+
     if (lctx.inp_ple_rows) {
         const auto & hp = lctx.model.hparams;
 
@@ -7521,7 +7834,8 @@ static size_t llama_output_reserve(llama_context & lctx, size_t n_outputs) {
 static void llama_graph_compute(
         llama_context & lctx,
           ggml_cgraph * gf,
-                  int   n_threads) {
+                  int   n_threads,
+                 bool   single_token_decode = false) {
 #ifdef GGML_USE_METAL
     if (ggml_backend_is_metal(lctx.backend_metal)) {
         ggml_backend_metal_set_n_cb(lctx.backend_metal, n_threads);
@@ -7535,8 +7849,10 @@ static void llama_graph_compute(
         ggml_backend_cpu_set_moe_expert_prefetch(lctx.backend_cpu, lctx.cparams.prefetch_experts);
     }
 
-    if (lctx.moe_cache) lctx.moe_cache->begin_compute();
-    ggml_backend_sched_graph_compute_async(lctx.sched, gf);
+    const bool periodic_tg_eligible = single_token_decode && !lctx.cparams.warmup && lctx.moe_cache;
+    if (lctx.moe_cache) lctx.moe_cache->begin_compute(periodic_tg_eligible);
+    const ggml_status status = ggml_backend_sched_graph_compute_async(lctx.sched, gf);
+    lctx.periodic_tg_completion.arm(periodic_tg_eligible, status == GGML_STATUS_SUCCESS);
 
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(lctx.sched));
 }
@@ -7559,7 +7875,7 @@ static void llama_graph_compute_sched(
         ggml_backend_cpu_set_moe_expert_prefetch(lctx.backend_cpu, lctx.cparams.prefetch_experts);
     }
 
-    if (lctx.moe_cache && sched == lctx.sched) lctx.moe_cache->begin_compute();
+    if (lctx.moe_cache && sched == lctx.sched) lctx.moe_cache->begin_compute(false);
     ggml_backend_sched_graph_compute_async(sched, gf);
 }
 
@@ -7807,13 +8123,35 @@ static int llama_decode_internal(
         }
     }
 
+    auto & ckpt = kv_self.ckpt;
+    bool capture_conv = ckpt.conv_slot >= 0 && ckpt.saved;
+    if (capture_conv) {
+        capture_conv = ckpt.per_step_n_tokens == 0 && n_tokens_all > 1 && batch_all.n_tokens <= ckpt.per_step_max_allocated;
+        ckpt.per_step_n_tokens = capture_conv ? batch_all.n_tokens : -1;
+    }
+
     bool warned_hybrid_mixed_repeat = false;
+    bool warned_qnext_mixed_repeat = false;
+    bool replayed = false;
     for (uint32_t cur_token = 0; cur_token < n_tokens_all; ) {
 #if IK_PRINT_TIMING
         auto tim1 = ggml_time_us();
 #endif
         uint32_t n_tokens = std::min(n_ubatch, n_tokens_all - cur_token);
-        if (llm_arch_is_hybrid(model.arch) &&
+        if (model.arch == LLM_ARCH_INKLING2_LOOP && n_tokens > 1) {
+            const int first_count = batch_all.n_seq_id ? batch_all.n_seq_id[cur_token] : 1;
+            uint32_t grouped = 1;
+            while (grouped < n_tokens) {
+                const uint32_t i = cur_token + grouped;
+                const llama_pos pos_i = batch_all.pos ? batch_all.pos[i] : batch_all.all_pos_0 + (llama_pos) i * batch_all.all_pos_1;
+                if (pos_i == 0 || (batch_all.seq_id && (batch_all.n_seq_id[i] != first_count ||
+                            !std::equal(batch_all.seq_id[cur_token], batch_all.seq_id[cur_token] + first_count, batch_all.seq_id[i])))) {
+                    break;
+                }
+                ++grouped;
+            }
+            n_tokens = grouped;
+        } else if (llm_arch_is_hybrid(model.arch) &&
                 n_tokens > 1 &&
                 batch_all.n_seq_id != nullptr &&
                 batch_all.seq_id != nullptr) {
@@ -8004,7 +8342,7 @@ static int llama_decode_internal(
                 // after enough generations, the benefit from this heuristic disappears
                 // if we start defragmenting the cache, the benefit from this will be more important
                 const uint32_t pad = llama_kv_cache::get_padding(cparams.flash_attn);
-                auto max_cell = llama_kv_cache_cell_max(kv_self, pad);
+                auto max_cell = llama_kv_cache_used_max(kv_self);
                 kv_self.n = std::min(kv_self.size, std::max(pad, GGML_PAD(max_cell, pad)));
             }
 
@@ -8025,6 +8363,7 @@ static int llama_decode_internal(
         auto & prev = cparams.mtp_op_type == MTP_OP_NONE ? lctx.prev : lctx.prev_mtp;
         ggml_cgraph * gf = nullptr;
         const uint64_t seq_fingerprint = llama_ubatch_seq_fingerprint(u_batch, lctx.model.arch);
+        ckpt.conv_offset = capture_conv ? (int) cur_token : -1;
         const uint64_t state_hash      = model_state_hash(lctx);
         if (!lctx.can_reuse_graph(u_batch, seq_fingerprint, state_hash)) {
             lctx.reset_scheduler();
@@ -8039,6 +8378,7 @@ static int llama_decode_internal(
 #endif
 
             gf = llm_build_context::llama_build_graph(lctx, u_batch, false);
+            ckpt.conv_offset = -1;
             if (gf == nullptr) {
                 return GGML_STATUS_FAILED;
             }
@@ -8066,10 +8406,15 @@ static int llama_decode_internal(
                         lctx.swa_window_view.w_view,
                         lctx.swa_window_view.win_off,
                         seq_fingerprint, state_hash, gf});
+                // a graph that re-pools every QSA block must not be reused by the next tokens
+                if (lctx.qsa_pooled_stale) {
+                    prev.reset();
+                }
             }
         } else {
             //printf("Reusing graph with type = %d, n_kv = %d, n_tokens = %d\n", cparams.mtp_op_type, (int)prev->n_kv, (int)prev->n_tokens);
             gf = prev->graph;
+            ckpt.conv_offset = -1;
         }
 
         if (cparams.mtp_op_type != MTP_OP_NONE) {
@@ -8143,7 +8488,8 @@ static int llama_decode_internal(
 #if IK_PRINT_TIMING == 1
         tim1 = ggml_time_us();
 #endif
-        if (lctx.dflash.capture) {
+        replayed = replayed || lctx.dsv41_replay.active;
+        if (lctx.dflash.capture && replayed) {
             llama_begin_dflash_capture_batch(&lctx, lctx.dsv41_replay.active
                     ? (int32_t) lctx.dsv41_replay.keep : (int32_t) n_tokens, false);
         }
@@ -8157,7 +8503,7 @@ static int llama_decode_internal(
         tim1 = ggml_time_us();
 #endif
         //fprintf(stderr, "%s: invoking llama_graph_compute\n", __func__);
-        llama_graph_compute(lctx, gf, n_threads);
+        llama_graph_compute(lctx, gf, n_threads, n_tokens_all == 1);
 
         if (llm_arch_is_dsv4(lctx.model.arch) &&
             llama_dsv4_per_step_capture_active(lctx, { LLAMA_CHECKPOINT_SPEC, 0, 0 }) &&
@@ -9235,6 +9581,7 @@ struct llama_model_params llama_model_default_params() {
         /*.tensor_buft_overrides       =*/ nullptr,
         /*.ngram_file                  =*/ nullptr,
         /*.nvfp4_precision             =*/ LLAMA_NVFP4_PRECISION_AUTO,
+        /*.fp8_precision               =*/ LLAMA_FP8_PRECISION_AUTO,
         /*.vocab_only                  =*/ false,
         /*.use_mmap                    =*/ true,
         /*.use_mlock                   =*/ false,
@@ -9316,6 +9663,7 @@ struct llama_context_params llama_context_default_params() {
         /*.dsa                         =*/ false,
         /*.fused_idx_topk              =*/ true,
         /*.swa_compress                =*/ false,
+        /*.force_experts_offload_device=*/ false,
         /*.dsv41_replay_keep           =*/ 256,
         /*.dsv4_legacy_state           =*/ false,
         /*.dsa_top_k                   =*/ -1,
@@ -10071,6 +10419,11 @@ struct llama_context * llama_init_from_model(
         params.flash_attn = false;
     }
 
+    if (params.flash_attn && model->hparams.f_max_alibi_bias > 0) {
+        LLAMA_LOG_WARN("%s: flash_attn is not supported with Alibi bias - forcing off\n", __func__);
+        params.flash_attn = false;
+    }
+
     if (params.n_seq_max > 1 && model->arch == LLM_ARCH_OPENPANGU) {
         // The MoME conv slot and the DSA indexer cache are single-sequence (one position
         // stream); parallel sequences would silently share and corrupt them.
@@ -10195,6 +10548,7 @@ struct llama_context * llama_init_from_model(
     cparams.dsa              = params.dsa;
     cparams.fused_idx_topk   = params.fused_idx_topk;
     cparams.swa_compress     = params.swa_compress;
+    cparams.force_experts_offload_device = params.force_experts_offload_device;
     cparams.dsv41_replay_keep = params.dsv41_replay_keep;
     if (cparams.dsv41_replay_keep > 0) {
         if (model->arch != LLM_ARCH_DEEPSEEK41) {
@@ -10223,8 +10577,7 @@ struct llama_context * llama_init_from_model(
     // The DSA lightning indexer is built only in the layer-mode (non-TP) attention path. Under
     // -sm graph / -sm attn the model runs the tensor-parallel attention path, which has no indexer,
     // so --dsa would silently run dense MLA. Warn instead of degrading silently.
-    if (cparams.dsa && model->arch != LLM_ARCH_MINIMAX_M3 &&
-            (model->split_mode == LLAMA_SPLIT_MODE_GRAPH || model->split_mode == LLAMA_SPLIT_MODE_ATTN)) {
+    if (cparams.dsa && model->arch != LLM_ARCH_MINIMAX_M3 && model->split_mode == LLAMA_SPLIT_MODE_GRAPH) {
         LLAMA_LOG_WARN("%s: --dsa is not active under -sm graph/attn (tensor-parallel attention has no indexer); running dense MLA\n", __func__);
     }
     cparams.prefetch_experts = params.prefetch_experts;
@@ -10367,6 +10720,7 @@ struct llama_context * llama_init_from_model(
     }
 
     if (model->arch != LLM_ARCH_GLM4 && model->arch != LLM_ARCH_GLM4_MOE && model->arch != LLM_ARCH_QWEN35 &&
+        model->arch != LLM_ARCH_SENSENOVA_LOOP &&
         model->arch != LLM_ARCH_QWEN35MOE && model->arch != LLM_ARCH_GEMMA4 &&
         model->arch != LLM_ARCH_GEMMA4_MTP && model->arch != LLM_ARCH_GLM_DSA &&
         model->arch != LLM_ARCH_GLM5NEXT &&
@@ -10375,6 +10729,7 @@ struct llama_context * llama_init_from_model(
         model->arch != LLM_ARCH_GEMMA4_ASSISTANT &&
         model->arch != LLM_ARCH_OPENPANGU &&
         model->arch != LLM_ARCH_QWEN4EXP &&
+        model->arch != LLM_ARCH_RAON1_NANO &&
         cparams.mtp != 0) {
         cparams.mtp = 0;
     }
@@ -10395,6 +10750,7 @@ struct llama_context * llama_init_from_model(
     LLAMA_LOG_INFO("%s: fused_mmad    = %d\n",     __func__, cparams.fused_mmad);
     LLAMA_LOG_INFO("%s: rope_cache    = %d\n",     __func__, cparams.rope_cache);
     LLAMA_LOG_INFO("%s: graph_reuse   = %d\n",     __func__, cparams.graph_reuse);
+    LLAMA_LOG_INFO("%s: feod          = %d\n",     __func__, cparams.force_experts_offload_device);
     if (model->arch == LLM_ARCH_GLM_DSA) {
         LLAMA_LOG_INFO("%s: dsa           = %d\n",     __func__, cparams.dsa);
         LLAMA_LOG_INFO("%s: dsa_idx_topk  = %d\n",     __func__, cparams.fused_idx_topk);
@@ -10501,7 +10857,7 @@ struct llama_context * llama_init_from_model(
             }
         }
 #elif defined(GGML_USE_VULKAN)
-        if (model->split_mode == LLAMA_SPLIT_MODE_GRAPH || model->split_mode == LLAMA_SPLIT_MODE_ATTN) {
+        if (model->split_mode == LLAMA_SPLIT_MODE_GRAPH) {
             LLAMA_LOG_ERROR("%s: split mode 'graph' or 'attn' not supported. Failed to initialize Vulkan backend\n", __func__);
             llama_free(ctx);
             return nullptr;
@@ -10792,6 +11148,9 @@ struct llama_context * llama_init_from_model(
                     ctx->moe_cache = std::make_unique<llama_moe_cache>(*model, ctx->backends, backend_buft,
                             cparams.moe_cache_size, cparams.moe_cache_policy, cparams.moe_cache_cpu_share);
                     ggml_backend_sched_set_copy_callback(ctx->sched, llama_context::sched_copy_moe_cache, ctx);
+                    ggml_backend_sched_set_expert_range_copy_callback(ctx->sched,
+                            llama_context::sched_copy_moe_cache_expert_range,
+                            ctx->moe_cache->copy_expert_range_min_tokens(), ctx);
                 } catch (const std::exception & e) {
                     LLAMA_LOG_ERROR("%s: failed to initialize MoE cache: %s\n", __func__, e.what());
                     llama_free(ctx);
@@ -10825,6 +11184,9 @@ struct llama_context * llama_init_from_model(
                     ctx->sched = ggml_backend_sched_new(ctx->backends.data(), backend_buft.data(), ctx->backends.size(), max_nodes, false);
                     if (ctx->moe_cache) {
                         ggml_backend_sched_set_copy_callback(ctx->sched, llama_context::sched_copy_moe_cache, ctx);
+                        ggml_backend_sched_set_expert_range_copy_callback(ctx->sched,
+                                llama_context::sched_copy_moe_cache_expert_range,
+                                ctx->moe_cache->copy_expert_range_min_tokens(), ctx);
                     }
                     gf_success = ggml_backend_sched_reserve(ctx->sched, gf);
                 }
@@ -11146,12 +11508,17 @@ enum llama_rope_type llama_rope_type(const struct llama_model * model) {
         case LLM_ARCH_REFACT:
         case LLM_ARCH_BLOOM:
         case LLM_ARCH_MAMBA:
+        case LLM_ARCH_NEMOTRON_H:
+        case LLM_ARCH_NEMOTRON_H_MOE:
         case LLM_ARCH_JINA_BERT_V2:
         case LLM_ARCH_T5:
         case LLM_ARCH_T5ENCODER:
         case LLM_ARCH_JAIS:
         case LLM_ARCH_GLM5NEXT:
         case LLM_ARCH_GLM5NEXT_DASHED:
+        case LLM_ARCH_RAON1_NANO:
+        case LLM_ARCH_RAON1:
+        case LLM_ARCH_INKLING2_LOOP:
             return LLAMA_ROPE_TYPE_NONE;
 
         // use what we call a normal RoPE, operating on pairs of consecutive head values
@@ -11226,12 +11593,14 @@ enum llama_rope_type llama_rope_type(const struct llama_model * model) {
         case LLM_ARCH_ORION:
         case LLM_ARCH_DOTS1:
         case LLM_ARCH_HUNYUAN_MOE:
+        case LLM_ARCH_HY_V3:
         case LLM_ARCH_OPENAI_MOE:
         case LLM_ARCH_BAILINGMOE2:
         case LLM_ARCH_MINIMAX_M2:
         case LLM_ARCH_MINIMAX_M3:
         case LLM_ARCH_MIMO2:
         case LLM_ARCH_SEED_OSS:
+        case LLM_ARCH_STEP5:
         case LLM_ARCH_STEP35:
         case LLM_ARCH_LAGUNA:
         case LLM_ARCH_GEMMA4:
@@ -11253,11 +11622,9 @@ enum llama_rope_type llama_rope_type(const struct llama_model * model) {
         case LLM_ARCH_QWEN3VLMOE:
         case LLM_ARCH_QWEN35MOE:
         case LLM_ARCH_QWEN35:
+        case LLM_ARCH_SENSENOVA_LOOP:
         case LLM_ARCH_QWEN4EXP:
             return LLAMA_ROPE_TYPE_IMROPE;
-
-        case LLM_ARCH_RAON1:
-            return LLAMA_ROPE_TYPE_NONE;
 
         // all model arches should be listed explicitly here
         case LLM_ARCH_UNKNOWN:
@@ -11297,6 +11664,10 @@ int32_t llama_n_layer(const struct llama_model * model) {
 
 float llama_rope_freq_scale_train(const struct llama_model * model) {
     return model->hparams.rope_freq_scale_train;
+}
+
+bool llama_model_fp8_w8a8(const struct llama_model * model) {
+    return model->fp8_w8a8;
 }
 
 int32_t llama_model_meta_val_str(const struct llama_model * model, const char * key, char * buf, size_t buf_size) {
@@ -11432,7 +11803,7 @@ static bool llama_control_vector_init(struct llama_control_vector & cvec, const 
     // split mode graph: one more copy of every layer on each device, so apply_to can
     // steer a device's partial before the reduce (see llama_control_vector::apply_to_reduce)
     std::vector<ggml_backend_buffer_type_t> dev_buft;
-    if ((model.split_mode == LLAMA_SPLIT_MODE_GRAPH || model.split_mode == LLAMA_SPLIT_MODE_ATTN) && model.splits.size() > 1) {
+    if (model.split_mode == LLAMA_SPLIT_MODE_GRAPH && model.splits.size() > 1) {
         for (size_t id = 0; id < model.splits.size(); ++id) {
             dev_buft.push_back(llama_default_buffer_type_offload(model, model.devices[id]));
         }
@@ -11651,10 +12022,54 @@ void llama_kv_cache_clear(struct llama_context * ctx) {
 }
 
 // Unified speculative-checkpoint
+static bool alloc_conv_windows(llama_kv_cache & kv, int history, int max_tokens) {
+    auto & ckpt = kv.ckpt;
+    std::map<ggml_backend_buffer_type_t, std::vector<int>> layers;
+    for (int il = 0; il < (int) kv.s_l.size(); ++il) {
+        if (auto state = kv.s_l[il]) {
+            layers[ggml_backend_buffer_get_type(state->buffer)].push_back(il);
+        }
+    }
+
+    ckpt.conv_windows.resize(kv.s_l.size());
+    for (const auto & [buft, visits] : layers) {
+        ggml_context_ptr ctx(ggml_init({visits.size() * ggml_tensor_overhead(), nullptr, true}));
+        for (int il : visits) {
+            auto state = kv.s_l[il];
+            auto window = ggml_new_tensor_3d(ctx.get(), state->type, history + max_tokens, state->ne[0] / history, state->ne[1]);
+            ggml_format_name(window, "conv_window_l%d", il);
+            ckpt.conv_windows[il] = window;
+        }
+        auto buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft);
+        if (!buf) {
+            ckpt.release_per_step();
+            return false;
+        }
+        ckpt.per_step_bufs.push_back(buf);
+        ckpt.per_step_ctxs.push_back(ctx.release());
+    }
+    ckpt.per_step_max_allocated = max_tokens;
+    return true;
+}
+
 static bool spec_ckpt_try_per_step(llama_kv_cache & kv, const llama_model & model, llama_ckpt_data ckpt_type, int max_tokens, uint32_t n_seq) {
-    // openPangu carries only a conv state and LFM2 a short-conv state (no SSM
+    if (model.arch == LLM_ARCH_INKLING2_LOOP || model.arch == LLM_ARCH_LFM2) {
+        return ckpt_type.type == LLAMA_CHECKPOINT_SPEC && kv.checkpoint_alloc_shadows(ckpt_type) &&
+            alloc_conv_windows(kv, model.hparams.n_shortconv_l_cache - 1, max_tokens);
+    }
+    // openPangu carries only a conv state and LFM2MOE and LFM3 a short-conv state (no SSM
     // term); the per-step path would divide by zero (ssm_dt_rank == 0), decline
-    if (model.arch == LLM_ARCH_OPENPANGU || model.arch == LLM_ARCH_LFM2 || model.arch == LLM_ARCH_LFM2MOE || model.arch == LLM_ARCH_LFM3) {
+    if (model.arch == LLM_ARCH_OPENPANGU || model.arch == LLM_ARCH_LFM2MOE || model.arch == LLM_ARCH_LFM3) {
+        kv.save_per_step_ssm = false;
+        return false;
+    }
+
+    // The standard Mamba-2 layout (Nemotron-H) keeps the rolling conv window in the k-side cache,
+    // not packed in front of the SSM state in s_l, which is the layout the per-step snapshots
+    // assume: restoring one would write the conv block into the front of the SSM state and leave
+    // the window itself untouched. Decline so the chain falls through to a state path that
+    // handles the two caches separately.
+    if (!model.hparams.use_qnext_state_layout && model.hparams.n_embd_k_s() > 0) {
         kv.save_per_step_ssm = false;
         return false;
     }
@@ -11698,6 +12113,7 @@ static bool spec_ckpt_try_per_step(llama_kv_cache & kv, const llama_model & mode
 
 static size_t llama_spec_ckpt_cpu_state_reserve(llama_context * ctx, llama_seq_id seq_id) {
     const auto & kv_self = ctx->kv_self;
+    const auto & hparams = ctx->model.hparams;
 
     if (ctx->model.arch == LLM_ARCH_OPENPANGU) {
         return llama_state_seq_get_size(ctx, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
@@ -11725,6 +12141,18 @@ static size_t llama_spec_ckpt_cpu_state_reserve(llama_context * ctx, llama_seq_i
 
     const uint32_t qnext_state = llama_kv_has_qnext_state_storage(kv_self) ? 1 : 0;
     size += sizeof(qnext_state);
+    if (qnext_state != 0) {
+        // standard Mamba-2 layers serialise their rolling conv state (k_l) as one more block
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            const bool has_conv = il < kv_self.k_l.size() && kv_self.k_l[il] != nullptr &&
+                il < hparams.n_layer && hparams.is_recurrent(il) &&
+                !hparams.use_qnext_state_layout && hparams.n_embd_k_s() > 0;
+            size += sizeof(int32_t) + sizeof(uint64_t) + sizeof(uint32_t);
+            if (has_conv) {
+                size += ggml_nbytes(kv_self.k_l[il]);
+            }
+        }
+    }
 
     if (qnext_state != 0) {
         for (uint32_t il = 0; il < n_layer; ++il) {
@@ -11806,6 +12234,8 @@ int llama_spec_ckpt_init(struct llama_context * ctx, llama_ckpt_data ckpt_type, 
             : spec_ckpt_try_per_step(kv, ctx->model, ckpt_type, max_tokens, n_seq);
     };
     const auto prepare_gpu_fallback = [&]() {
+        // the standard Mamba-2 layout keeps the conv window in k_l; checkpoint_alloc_shadows
+        // mirrors that row too when conv_state_position_strict is set
         return is_dsv4
             ? llama_dsv4_spec_ckpt_prepare(ctx, ckpt_type, LLAMA_SPEC_CKPT_GPU_FALLBACK, max_tokens)
             : kv.checkpoint_alloc_shadows(ckpt_type);
@@ -11834,8 +12264,12 @@ int llama_spec_ckpt_init(struct llama_context * ctx, llama_ckpt_data ckpt_type, 
         if (prepare_gpu_fallback()) {
             resolved = LLAMA_SPEC_CKPT_GPU_FALLBACK;
         } else if (mode == LLAMA_SPEC_CKPT_GPU_FALLBACK) {
+            if (ckpt_type.type == LLAMA_CHECKPOINT_REWIND) {
+                LLAMA_LOG_ERROR("%s: request-time ban rewind checkpoint allocation failed\n", __func__);
+            } else {
             LLAMA_LOG_ERROR("%s: failed to preallocate gpu-fallback checkpoint shadows at startup; --spec-ckpt-mode=%s requires startup allocation\n",
                     __func__, llama_spec_ckpt_mode_name(mode));
+            }
             return (int)LLAMA_SPEC_CKPT_NONE;
         } else {
             LLAMA_LOG_WARN("%s: auto checkpoint mode could not preallocate gpu-fallback checkpoint shadows; falling back to cpu\n",
@@ -11881,6 +12315,11 @@ bool llama_spec_ckpt_save(struct llama_context * ctx, llama_ckpt_data ckpt_type,
             if (llm_arch_is_dsv4(ctx->model.arch)) {
                 return llama_dsv4_spec_ckpt_save(ctx, ckpt_type, true);
             }
+            if (!ckpt.conv_windows.empty()) {
+                ckpt.conv_slot = seq_id;
+                ckpt.per_step_n_tokens = 0;
+                return kv.checkpoint_save(ctx->sched, ckpt_type);
+            }
             kv.save_per_step_ssm = true;
             return true;
 
@@ -11912,6 +12351,9 @@ bool llama_rewind_ckpt_save(struct llama_context * ctx, llama_ckpt_data ckpt_typ
     auto success = llama_spec_ckpt_save(ctx, ckpt_type, seq_id);
     if (!success) {
         llama_spec_ckpt_discard(ctx, ckpt_type);
+        if (ckpt_type.type == LLAMA_CHECKPOINT_REWIND) {
+            ctx->kv_self.ckpt_rewind_map.erase(ckpt_type.pos1);
+        }
     }
     return success;
 }
@@ -11952,6 +12394,13 @@ llama_pos llama_rewind_ckpt_pos(struct llama_context * ctx, llama_ckpt_data ckpt
         if (it->first > ckpt_type.pos1) {
             break;
         } else {
+            if (llm_arch_is_dsv4(ctx->model.arch)) {
+                const auto & ckpt = *it->second;
+                if (!ckpt.dsv4_shadow_saved && !ckpt.dsv4_per_step_saved && ckpt.dsv4_state_data.empty()) {
+                    ++it;
+                    continue;
+                }
+            }
             pos = it->first;
             ++it;
         }
@@ -11959,6 +12408,57 @@ llama_pos llama_rewind_ckpt_pos(struct llama_context * ctx, llama_ckpt_data ckpt
     return pos;
 }
 
+
+static bool restore_conv_windows(llama_context & lctx, int step, llama_seq_id slot) {
+    const auto & kv = lctx.kv_self;
+    auto & ckpt = lctx.kv_self.ckpt;
+    const auto key = std::make_pair(slot, step);
+    auto it = ckpt.conv_restore_graphs.find(key);
+    if (it == ckpt.conv_restore_graphs.end()) {
+        std::map<ggml_backend_t, std::vector<int>> layers;
+        for (int il = 0; il < (int) ckpt.conv_windows.size(); ++il) {
+            if (auto window = ckpt.conv_windows[il]) {
+                auto backend = ggml_backend_sched_get_backend_from_buffer(lctx.sched, window->buffer);
+                if (!backend && ggml_backend_buffer_is_host(window->buffer)) {
+                    backend = lctx.backend_cpu;
+                }
+                layers[backend].push_back(il);
+            }
+        }
+
+        std::vector<std::pair<ggml_backend_t, ggml_cgraph *>> graphs;
+        for (const auto & [backend, visits] : layers) {
+            const size_t nodes = 3 * visits.size();
+            auto ctx = ggml_init({nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(nodes, false), nullptr, true});
+            ckpt.per_step_ctxs.push_back(ctx);
+            auto graph = ggml_new_graph_custom(ctx, nodes, false);
+            for (int il : visits) {
+                auto window = ckpt.conv_windows[il];
+                auto state = kv.s_l[il];
+                const int history = window->ne[0] - ckpt.per_step_max_allocated;
+                auto src = ggml_view_2d(ctx, window, history, window->ne[1],
+                        window->nb[1], slot * window->nb[2] + (step + 1) * window->nb[0]);
+                auto dst = ggml_view_2d(ctx, state, history, window->ne[1],
+                        history * state->nb[0], slot * state->nb[1]);
+                auto copy = ggml_cpy(ctx, src, dst);
+                ggml_backend_view_init(src);
+                ggml_backend_view_init(dst);
+                ggml_backend_view_init(copy);
+                ggml_build_forward_expand(graph, copy);
+            }
+            graphs.emplace_back(backend, graph);
+        }
+        it = ckpt.conv_restore_graphs.emplace(key, std::move(graphs)).first;
+    }
+
+    ggml_backend_sched_synchronize(lctx.sched);
+    for (const auto & [backend, graph] : it->second) {
+        if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+    }
+    return true;
+}
 
 enum llama_spec_ckpt_restore_result llama_spec_ckpt_restore_ex(
         struct llama_context * ctx, llama_ckpt_data ckpt_type, llama_seq_id seq_id,
@@ -11978,6 +12478,23 @@ enum llama_spec_ckpt_restore_result llama_spec_ckpt_restore_ex(
                 llama_kv_cache_seq_rm(kv, seq_id, accepted_pos + 1, -1);
                 return llama_dsv4_spec_ckpt_restore(ctx, ckpt_type, true, accepted_step);
             }
+            if (!ckpt.conv_windows.empty()) {
+                if (!ckpt.saved) {
+                    LLAMA_LOG_ERROR("%s: no conv checkpoint for sequence %d\n", __func__, seq_id);
+                    return LLAMA_SPEC_CKPT_RESTORE_FAILED;
+                }
+                ckpt.conv_slot = -1;
+                if (accepted_step >= 0 && accepted_step < ckpt.per_step_n_tokens &&
+                        llama_kv_cache_seq_rm(kv, seq_id, n_past + accepted_step + 1, -1) &&
+                        restore_conv_windows(*ctx, accepted_step, seq_id)) {
+                    return LLAMA_SPEC_CKPT_RESTORE_DIRECT;
+                }
+                if (!kv.checkpoint_restore(ctx->sched, ckpt_type) || !llama_kv_cache_seq_rm(kv, seq_id, n_past, -1)) {
+                    LLAMA_LOG_ERROR("%s: cannot restore conv checkpoint at position %d for replay\n", __func__, n_past);
+                    return LLAMA_SPEC_CKPT_RESTORE_FAILED;
+                }
+                return LLAMA_SPEC_CKPT_RESTORE_BASE_REPLAY_REQUIRED;
+            }
             if (seq_id < 0) {
                 return LLAMA_SPEC_CKPT_RESTORE_FAILED;
             }
@@ -11992,7 +12509,9 @@ enum llama_spec_ckpt_restore_result llama_spec_ckpt_restore_ex(
                 return LLAMA_SPEC_CKPT_RESTORE_BASE_REPLAY_REQUIRED;
             }
             const llama_pos accepted_pos = n_past + accepted_step;
-            if (seq_id >= 0 && (uint32_t)seq_id < kv.size) {
+            // only a recurrent cache keeps a sequence's state in cells[seq_id]; in a hybrid cache that
+            // cell is an attention cell of some other position
+            if (kv.recurrent && seq_id >= 0 && (uint32_t)seq_id < kv.size) {
                 kv.cells[seq_id].pos = accepted_pos;
             }
             llama_kv_cache_seq_rm(kv, seq_id, accepted_pos + 1, -1);
@@ -12050,6 +12569,7 @@ void llama_spec_ckpt_discard(struct llama_context * ctx, llama_ckpt_data ckpt_ty
 
     const int32_t n_spec = (int32_t) kv.ckpt_spec_pool.size();
     if (ckpt.selected_spec_mode == LLAMA_SPEC_CKPT_PER_STEP) {
+        ckpt.conv_slot = -1;
         // With a single slot there is no other slot whose in-flight restore depends on the
         // shared checkpoint, so do the full teardown. With several slots one slot's discard
         // must not delete the snapshots the others still need: only mark the saved snapshots
@@ -12094,7 +12614,19 @@ void llama_kv_cache_seq_cp(struct llama_context * ctx, llama_seq_id seq_id_src, 
     if (seq_id_src == seq_id_dst) {
         return;
     }
-    llama_kv_cache_seq_cp(ctx->kv_self, seq_id_src, seq_id_dst, p0, p1);
+    auto & cache = ctx->kv_self;
+    if (cache.s_l_direct_seq_cp &&
+            llama_kv_qnext_seq_id_in_range(cache, seq_id_src) &&
+            llama_kv_qnext_seq_id_in_range(cache, seq_id_dst)) {
+        ggml_backend_sched_synchronize(ctx->sched);
+        std::vector<uint8_t> row;
+        for (auto * state : cache.s_l) {
+            row.resize(state->nb[1]);
+            ggml_backend_tensor_get(state, row.data(), seq_id_src * state->nb[1], row.size());
+            ggml_backend_tensor_set(state, row.data(), seq_id_dst * state->nb[1], row.size());
+        }
+    }
+    llama_kv_cache_seq_cp(cache, seq_id_src, seq_id_dst, p0, p1);
     if (auto it = ctx->ple_hist.find(seq_id_src); it != ctx->ple_hist.end()) {
         ctx->ple_hist[seq_id_dst] = it->second;
     }
@@ -12212,14 +12744,17 @@ static uint32_t dsv4_state_n_used_k_rows(llama_pos pos_max, uint32_t ratio, uint
     return (uint32_t) std::min<uint64_t>(kv_rows, n_rows);
 }
 
+// rows per stream of the largest tensor: with shared streams the index-key owners do not all
+// have the same number of rows, and each tensor saves min(its own rows, this count)
 static uint32_t dsv4_cache_stream_rows(const std::vector<ggml_tensor *> & vec, uint32_t n_stream) {
     n_stream = std::max<uint32_t>(1, n_stream);
+    uint32_t rows = 0;
     for (const auto * t : vec) {
         if (t != nullptr && t->ne[1] % n_stream == 0) {
-            return (uint32_t)(t->ne[1] / n_stream);
+            rows = std::max(rows, (uint32_t)(t->ne[1] / n_stream));
         }
     }
-    return 0;
+    return rows;
 }
 
 // Compute per-stream byte offset and size for a DSV4 cache tensor.
@@ -12406,7 +12941,11 @@ struct llama_data_write {
             // a compacted layer holds the only copy of its window, so partial state has to carry it.
             // the openPangu layout is excluded: it records no live_swa(), and seq_rm can move head_swa
             // between save and restore, so writer and reader would disagree on the row count.
-            const bool has_k_cache = kv_self.k_l[il] != nullptr && (need_kv || (!openpangu_partial && kv_self.is_compacted((int) il)));
+            // a recurrent layer of the standard Mamba-2 layout keeps its rolling conv window in
+            // k_l, so that slot is not a K cache; tie this to the layout, not to the arch
+            const bool has_k_cache = kv_self.k_l[il] != nullptr &&
+                !(hparams.is_recurrent((uint32_t) il) && !hparams.use_qnext_state_layout && hparams.n_embd_k_s() > 0) &&
+                (need_kv || (!openpangu_partial && kv_self.is_compacted((int) il)));
 
             // Write key type
             const int32_t k_type_i = has_k_cache ? (int32_t) kv_self.k_l[il]->type : -1;
@@ -12546,7 +13085,7 @@ struct llama_data_write {
                     if (seq_id == -1) {
                         s_rows = n_slots;
                     } else if (llama_kv_qnext_seq_id_in_range(kv_self, seq_id) && (uint32_t) seq_id < kv_self.size) {
-                        llama_seq_id src_seq_id = kv_self.cells[seq_id].src;
+                        llama_seq_id src_seq_id = kv_self.s_l_direct_seq_cp ? seq_id : kv_self.cells[seq_id].src;
                         if (llama_kv_qnext_seq_id_in_range(kv_self, src_seq_id)) {
                             s_rows = 1;
                             s_offset = (size_t) src_seq_id * s_size_row;
@@ -12558,6 +13097,42 @@ struct llama_data_write {
 
                 if (has_s_cache && s_rows > 0) {
                     write_tensor_data(kv_self.s_l[il], s_offset, s_rows * s_size_row, il);
+                }
+            }
+        }
+
+        // standard-layout recurrent layers (Nemotron-H): the rolling conv state lives in k_l
+        if (qnext_state != 0) {
+            for (uint32_t il = 0; il < n_layer; ++il) {
+                const bool has_conv_cache = il < kv_self.k_l.size() && kv_self.k_l[il] != nullptr &&
+                    il < (uint32_t) hparams.n_layer && hparams.is_recurrent(il) &&
+                    !hparams.use_qnext_state_layout && hparams.n_embd_k_s() > 0;
+
+                const int32_t c_type_i = has_conv_cache ? (int32_t) kv_self.k_l[il]->type : -1;
+                write(&c_type_i, sizeof(c_type_i));
+
+                const uint64_t c_size_row = has_conv_cache ? ggml_row_size(kv_self.k_l[il]->type, kv_self.k_l[il]->ne[0]) : 0;
+                write(&c_size_row, sizeof(c_size_row));
+
+                uint32_t c_rows = 0;
+                size_t c_offset = 0;
+                if (has_conv_cache) {
+                    const uint32_t n_slots = (uint32_t) kv_self.k_l[il]->ne[1];
+                    if (seq_id == -1) {
+                        c_rows = n_slots;
+                    } else if (llama_kv_qnext_seq_id_in_range(kv_self, seq_id) && (uint32_t) seq_id < kv_self.size) {
+                        llama_seq_id src_seq_id = kv_self.cells[seq_id].src;
+                        if (llama_kv_qnext_seq_id_in_range(kv_self, src_seq_id)) {
+                            c_rows = 1;
+                            c_offset = (size_t) src_seq_id * c_size_row;
+                        }
+                    }
+                }
+
+                write(&c_rows, sizeof(c_rows));
+
+                if (has_conv_cache && c_rows > 0) {
+                    write_tensor_data(kv_self.k_l[il], c_offset, c_rows * c_size_row, il);
                 }
             }
         }
@@ -13031,6 +13606,7 @@ struct llama_data_read {
 
             kv_self.head = 0;
             kv_self.used = cell_count;
+            kv_self.used_max = cell_count;
         }
 
         return true;
@@ -13214,7 +13790,11 @@ struct llama_data_read {
             const uint32_t n_embd_k_gqa = llama_kv_k_row_embd(ctx->model, hparams, il);
             const uint32_t n_embd_head_qk_rope = hparams.n_rot;
             const uint32_t kv_lora_rank = hparams.n_lora_kv;
-            const bool has_k_cache = kv_self.k_l[il] != nullptr && (need_kv || (!openpangu_partial && kv_self.is_compacted((int) il)));
+            // a recurrent layer of the standard Mamba-2 layout keeps its rolling conv window in
+            // k_l, so that slot is not a K cache; tie this to the layout, not to the arch
+            const bool has_k_cache = kv_self.k_l[il] != nullptr &&
+                !(hparams.is_recurrent((uint32_t) il) && !hparams.use_qnext_state_layout && hparams.n_embd_k_s() > 0) &&
+                (need_kv || (!openpangu_partial && kv_self.is_compacted((int) il)));
 
 
             // Read type of key
@@ -13466,6 +14046,66 @@ struct llama_data_read {
             for (auto * t : kv_self.k_l) ggml_numa_tensor_resync(t);
             for (auto * t : kv_self.v_l) ggml_numa_tensor_resync(t);
             for (auto * t : kv_self.s_l) ggml_numa_tensor_resync(t);
+        }
+
+        // standard-layout recurrent layers (Nemotron-H): the rolling conv state lives in k_l
+        if (qnext_state_ref != 0) {
+            for (uint32_t il = 0; il < n_layer; ++il) {
+                const bool has_conv_cache = il < kv_self.k_l.size() && kv_self.k_l[il] != nullptr &&
+                    il < (uint32_t) hparams.n_layer && hparams.is_recurrent(il) &&
+                    !hparams.use_qnext_state_layout && hparams.n_embd_k_s() > 0;
+
+                int32_t c_type_i_ref = 0;
+                read_to(&c_type_i_ref, sizeof(c_type_i_ref));
+                if (!has_conv_cache) {
+                    if (c_type_i_ref != -1) {
+                        LLAMA_LOG_ERROR("%s: missing conv state cache for layer %d\n", __func__, il);
+                        return false;
+                    }
+                } else {
+                    const int32_t c_type_i = (int32_t) kv_self.k_l[il]->type;
+                    if (c_type_i != c_type_i_ref) {
+                        LLAMA_LOG_ERROR("%s: mismatched conv state type (%d != %d, layer %d)\n", __func__, c_type_i, c_type_i_ref, il);
+                        return false;
+                    }
+                }
+
+                uint64_t c_size_row_ref = 0;
+                read_to(&c_size_row_ref, sizeof(c_size_row_ref));
+
+                const uint64_t c_size_row = has_conv_cache ? ggml_row_size(kv_self.k_l[il]->type, kv_self.k_l[il]->ne[0]) : 0;
+                if (c_size_row != c_size_row_ref) {
+                    LLAMA_LOG_ERROR("%s: mismatched conv state row size (%zu != %zu, layer %d)\n",
+                            __func__, (size_t) c_size_row, (size_t) c_size_row_ref, il);
+                    return false;
+                }
+
+                uint32_t c_rows_ref = 0;
+                read_to(&c_rows_ref, sizeof(c_rows_ref));
+
+                uint32_t c_rows = 0;
+                uint32_t c_dst_row = 0;
+                if (has_conv_cache) {
+                    const uint32_t n_slots = (uint32_t) kv_self.k_l[il]->ne[1];
+                    if (seq_id == -1) {
+                        c_rows = n_slots;
+                    } else if (llama_kv_qnext_seq_id_in_range(kv_self, seq_id)) {
+                        c_rows = 1;
+                        c_dst_row = (uint32_t) seq_id;
+                    }
+                }
+
+                if (c_rows_ref != c_rows) {
+                    LLAMA_LOG_ERROR("%s: mismatched conv state row count (%u != %u, layer %d)\n", __func__, c_rows, c_rows_ref, il);
+                    return false;
+                }
+
+                if (c_rows > 0) {
+                    const size_t c_data_size = c_rows * c_size_row;
+                    const size_t c_dst_offset = (size_t) c_dst_row * c_size_row;
+                    ggml_backend_tensor_set(kv_self.k_l[il], read(c_data_size), c_dst_offset, c_data_size);
+                }
+            }
         }
 
         // DSA lightning-indexer key cache (kv_self.kr_l).
@@ -14308,7 +14948,15 @@ static size_t llama_state_seq_load_file_internal(struct llama_context * ctx, con
             LLAMA_LOG_ERROR("%s: failed to restore sequence state\n", __func__);
             return 0;
         }
-        GGML_ASSERT(nread <= state_size);
+        if (nread != state_size) {
+            LLAMA_LOG_ERROR("%s: did not read all of the sequence state file data! size %zu, got %zu\n", __func__, state_size, nread);
+            if (dest_seq_id == -1) {
+                llama_kv_cache_clear(ctx);
+            } else {
+                llama_kv_cache_seq_rm(ctx, dest_seq_id, -1, -1);
+            }
+            return 0;
+        }
         GGML_ASSERT(nread + sizeof(uint32_t) * 3 + sizeof(llama_token) * *n_token_count_out == file.tell());
     }
 
@@ -14394,8 +15042,41 @@ void llama_set_embeddings(struct llama_context * ctx, bool embeddings) {
     ctx->cparams.embeddings = embeddings;
 }
 
+bool llama_set_reasoning_effort(struct llama_context * ctx, llama_seq_id seq_id, const char * level) {
+    const auto & model = ctx->model;
+    if (!model.has_reasoning_effort_steering()) {
+        return true; // model does not steer: nothing to do
+    }
+
+    float alpha = model.reasoning_effort_default_alpha;
+    if (level != nullptr && level[0] != '\0' && strcmp(level, "default") != 0) {
+        if (strcmp(level, "none") == 0) {
+            alpha = 0.0f;
+        } else {
+            bool found = false;
+            for (size_t i = 0; i < model.reasoning_effort_names.size(); ++i) {
+                if (model.reasoning_effort_names[i] == level) {
+                    alpha = model.reasoning_effort_alphas[i];
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                return false;
+            }
+        }
+    }
+
+    ctx->reasoning_effort_by_seq[seq_id] = alpha;
+    return true;
+}
+
 void llama_set_causal_attn(struct llama_context * ctx, bool causal_attn) {
     ctx->cparams.causal_attn = causal_attn;
+}
+
+void llama_set_warmup(struct llama_context * ctx, bool warmup) {
+    ctx->cparams.warmup = warmup;
 }
 
 struct llama_batch llama_batch_get_one(
@@ -14648,6 +15329,12 @@ void llama_set_mtp_n_heads(llama_context * ctx, int32_t mtp_n_heads) {
 void llama_synchronize(struct llama_context * ctx) {
     ggml_backend_sched_synchronize(ctx->sched);
 
+    const bool periodic_tg_sync_eligible = ctx->n_queued_tokens == 1 &&
+            !ctx->cparams.warmup && ctx->moe_cache != nullptr;
+    if (ctx->periodic_tg_completion.consume(periodic_tg_sync_eligible)) {
+        ctx->moe_cache->periodic_tg_token_complete();
+    }
+
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
     // this should only happen when using batch size 1 to evaluate a batch
@@ -14705,7 +15392,7 @@ float * llama_get_logits_ith(struct llama_context * ctx, int32_t i) {
             throw std::runtime_error(format("corrupt output buffer (j=%d, n_outputs=%d)", j, ctx->n_outputs));
         }
 
-        return ctx->logits + j*ctx->model.hparams.n_vocab;
+        return ctx->logits + (size_t) j*ctx->model.hparams.n_vocab;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s (n_outputs=%d, output_ids=%zu)\n",
                 __func__, i, err.what(), ctx->n_outputs, ctx->output_ids.size());
@@ -15798,6 +16485,10 @@ llama_token llama_sample_token_mirostat_v2(struct llama_context * ctx, llama_tok
 
 llama_token llama_sample_token_greedy(struct llama_context * ctx, llama_token_data_array * candidates) {
     return llama_sample_token_greedy_impl(ctx ? &ctx->sampling : nullptr, candidates);
+}
+
+llama_token llama_sample_token_greedy_logits(struct llama_context * ctx, const float * logits, int32_t n_logits) {
+    return llama_sample_token_greedy_logits_impl(ctx ? &ctx->sampling : nullptr, logits, n_logits);
 }
 
 llama_token llama_sample_token_with_rng(struct llama_context * ctx, llama_token_data_array * candidates, std::mt19937 & rng) {

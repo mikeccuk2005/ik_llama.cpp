@@ -1124,7 +1124,9 @@ GGML_CALL static void ggml_backend_rpc_event_wait(ggml_backend_t backend, ggml_b
 
 GGML_CALL static bool ggml_backend_rpc_supports_op(ggml_backend_t backend, const ggml_tensor * op) {
     UNUSED(backend);
-    UNUSED(op);
+    if (op->op == GGML_OP_FLASH_ATTN_EXT && op->src[6]) {
+        return false;
+    }
     //TODO: call the remote backend and cache the results
     return true;
 }
@@ -1178,6 +1180,7 @@ static ggml_backend_i ggml_backend_rpc_interface = {
     /* .event_record            = */ ggml_backend_rpc_event_record,
     /* .event_wait              = */ ggml_backend_rpc_event_wait,
     /* .event_synchronize       = */ ggml_backend_rpc_device_event_synchronize,
+    /* .cpy_all_inputs          = */ NULL,
 };
 
 GGML_API GGML_CALL ggml_backend_buffer_type_t ggml_backend_rpc_buffer_type(const char * endpoint, uint32_t device) {

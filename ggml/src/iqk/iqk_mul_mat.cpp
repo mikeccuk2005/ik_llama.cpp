@@ -15,6 +15,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
 #include <set>
 #include <mutex>
 #include <string>
@@ -55,7 +56,7 @@
 //
 // Main idea is that unpacking the quants and the block scales to
 // be ready for dot products with the corresponding Q8_X quants
-// takes time. Hence, if we are performing a QX x Q8_X matrix matrix
+// takes time. Hence, if we are performing a QX x Q8_X matrix-matrix
 // multiplication (as needed for prompt processing), we can get
 // a significant speedup by reusing the unpacked QX quants and scales
 // for multiplication with several Q8_X columns.
@@ -258,6 +259,10 @@ struct MulMat {
     }
     static bool prepare(int typeA, int typeB, int ne00, MulMat& mm, int Ny);
     static inline ggml_type is_dequant_better(ggml_type type, int nrc_y) {
+        if (type == GGML_TYPE_F8_E4M3_KS) return nrc_y >= 32 ? GGML_TYPE_BF16 : type;
+#if defined __AVX2__ && !defined __AVX512F__
+        if (type == GGML_TYPE_F8_E4M3_B128) return nrc_y >= 32 ? GGML_TYPE_F32 : type;
+#endif
 #ifdef __AVX2__
 #ifdef HAVE_FANCY_SIMD
         auto q8_k_type = GGML_TYPE_Q8_K_R16;
@@ -380,6 +385,7 @@ struct MulMat {
             case GGML_TYPE_Q8_0   : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
             case GGML_TYPE_IQ4_NL : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
             case GGML_TYPE_MXFP4  : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
+            case GGML_TYPE_MXFP4_R8: return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
             case GGML_TYPE_NVFP4_KS: return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
             case GGML_TYPE_IQ1_KT : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
             case GGML_TYPE_IQ2_KT : return nrc_y >= 16 ? GGML_TYPE_Q8_0_R8 : type;
@@ -513,6 +519,10 @@ static work_buffer_t & thread_local_work_buffer() {
 }
 
 bool iqk_convert_repack(int typeA, int n, const void * vx, size_t bx, void * vy, size_t stride_y, int nrc_x) {
+    if (typeA == GGML_TYPE_F8_E4M3_KS || typeA == GGML_TYPE_F8_E4M3_B128) {
+        return iqk_convert_f8(typeA, n, vx, bx, vy, stride_y, nrc_x);
+    }
+
 
     switch (typeA) {
         //case GGML_TYPE_F16:
@@ -637,6 +647,43 @@ static void split_units_and_columns(int nunit, int nrow, int Ny, int max_units, 
     }
 }
 
+static void mul_mat_f8_ks_repacked(MulMat& mm, int n, const void * vx, size_t bx,
+        const void * scales, size_t scale_stride, DataInfo info, int nrc_x, int last_y) {
+    const DataInfo out = info;
+    mm.mul_mat_NxM(n, vx, bx, info, nrc_x, last_y);
+    for (int iy = 0; iy < last_y - out.cur_y; ++iy) {
+        float * dst = out.dst_row(iy);
+        for (int ix = 0; ix < nrc_x; ++ix) {
+            float scale;
+            memcpy(&scale, (const char *)scales + ix*scale_stride, sizeof(scale));
+            dst[ix] *= scale;
+        }
+    }
+}
+
+static inline bool is_f8_q80(int typeA, int typeB) {
+    return (typeA == GGML_TYPE_F8_E4M3_KS || typeA == GGML_TYPE_F8_E4M3_B128) && typeB != GGML_TYPE_F32 && typeB != GGML_TYPE_BF16;
+}
+
+static inline ggml_type f8_q80_type(long Nx, int Ny) {
+    const auto type = MulMat::is_dequant_better(GGML_TYPE_Q8_0, Ny);
+    return Nx%MulMat::num_rows(type) ? GGML_TYPE_Q8_0 : type;
+}
+
+static void convert_f8_q80(ggml_type type, int typeA, int n, const void * vx, size_t bx, void * vy, int nrc_x) {
+    const size_t row_size = ggml_row_size(GGML_TYPE_Q8_0, n);
+    if (type == GGML_TYPE_Q8_0) {
+        iqk_convert_f8_q80(typeA, n, vx, bx, vy, row_size, nrc_x);
+        return;
+    }
+    thread_local work_buffer_t q8;
+    if (q8.size() < row_size*nrc_x) q8.resize(row_size*nrc_x);
+    iqk_convert_f8_q80(typeA, n, vx, bx, q8.data(), row_size, nrc_x);
+    if (!iqk_convert_repack(GGML_TYPE_Q8_0, n, q8.data(), row_size, vy, n, nrc_x)) {
+        GGML_ABORT("Fatal error");
+    }
+}
+
 extern "C" IQK_API bool iqk_mul_mat(long Nx, long Ny, long ne00,
         int typeA, const void * A, long strideA,
         int typeB, const void * B, long strideB,
@@ -649,7 +696,8 @@ extern "C" IQK_API bool iqk_mul_mat(long Nx, long Ny, long ne00,
     size_t row_size_qx = strideA; //*ggml_type_size(ggml_type(typeA));
     size_t row_size_qy = strideB; //*ggml_type_size(ggml_type(typeB));
 
-    if (Nx/nth < k_min_step) {
+    const bool f8_q80 = is_f8_q80(typeA, typeB);
+    if (Nx/nth < k_min_step && !f8_q80) {
         if (auto dequant_type = MulMat::is_dequant_better(ggml_type(typeA), Ny); Ny >= 64 && dequant_type != ggml_type(typeA) &&
                 Nx%MulMat::num_rows(dequant_type) == 0 && MulMat::prepare(dequant_type, typeB, ne00, mm, Ny)) {
             constexpr int k_y_step = 64;
@@ -676,7 +724,12 @@ extern "C" IQK_API bool iqk_mul_mat(long Nx, long Ny, long ne00,
                     converted_ix = ix;
                 }
                 DataInfo info{C + ix, (const char *)B, (size_t)stride_C, row_size_qy, iy, 1, nullptr, 0};
+                if (typeA == GGML_TYPE_F8_E4M3_KS) {
+                    mul_mat_f8_ks_repacked(mm, ne00, f.data(), row_size_dq,
+                            (const char *)A + ix*strideA, strideA, info, nrc_x, iy + nrc_y);
+                } else {
                 mm.mul_mat_NxM(ne00, f.data(), row_size_dq, info, nrc_x, iy + nrc_y);
+            }
             }
             return true;
         }
@@ -734,7 +787,7 @@ extern "C" IQK_API bool iqk_mul_mat(long Nx, long Ny, long ne00,
     int npt = (Nx + nth - 1)/nth;
 
     auto etypeA = ggml_type(typeA);
-    if (auto dequant_type = MulMat::is_dequant_better(etypeA, Ny); npt >= 16 &&
+    if (auto dequant_type = f8_q80 ? f8_q80_type(Nx, Ny) : MulMat::is_dequant_better(etypeA, Ny); (npt >= 16 || f8_q80) &&
              dequant_type != etypeA && MulMat::prepare(dequant_type, typeB, ne00, mm, Ny) &&
              Nx%MulMat::num_rows(ggml_type(dequant_type)) == 0) {
 
@@ -750,11 +803,18 @@ extern "C" IQK_API bool iqk_mul_mat(long Nx, long Ny, long ne00,
         split_units_and_columns(Nx/num_rows, num_rows, Ny, std::max(1, k_x_step/num_rows), true, ith, nth,
                 [&](int ix, int nrc_x, int first_y, int last_y) {
             if (f.size() < row_size_qx*nrc_x) f.resize(row_size_qx*nrc_x);
-            if (!iqk_convert_repack(typeA, ne00, (const char *)A + ix*strideA, strideA, f.data(), ne00, nrc_x)) {
+            if (f8_q80) {
+                convert_f8_q80(dequant_type, typeA, ne00, (const char *)A + ix*strideA, strideA, f.data(), nrc_x);
+            } else if (!iqk_convert_repack(typeA, ne00, (const char *)A + ix*strideA, strideA, f.data(), ne00, nrc_x)) {
                 GGML_ABORT("Fatal error");
             }
             DataInfo info{C + ix, (const char *)B, (size_t)stride_C, row_size_qy, first_y, 1, nullptr, 0};
+            if (typeA == GGML_TYPE_F8_E4M3_KS && !f8_q80) {
+                mul_mat_f8_ks_repacked(mm, ne00, f.data(), row_size_qx,
+                        (const char *)A + ix*strideA, strideA, info, nrc_x, last_y);
+            } else {
             mm.mul_mat_NxM(ne00, f.data(), row_size_qx, info, nrc_x, last_y);
+            }
         });
 
         return true;
@@ -1080,7 +1140,8 @@ extern "C" IQK_API bool iqk_mul_mat_moe(long Nx, long Ny, long ne00, int ne11,
 
     auto etypeA = ggml_type(typeA);
     //auto etypeB = ggml_type(typeB);
-    auto dequant_type = MulMat::is_dequant_better(etypeA, Ny);
+    const bool f8_q80 = is_f8_q80(typeA, typeB);
+    auto dequant_type = f8_q80 ? f8_q80_type(Nx, Ny) : MulMat::is_dequant_better(etypeA, Ny);
     //if (etypeB != GGML_TYPE_F32) {
     //    if (ith == 0) printf("%s: typeA = %s, typeB = %s, dequant_type = %s\n", __func__, ggml_type_name(etypeA), ggml_type_name(etypeB), ggml_type_name(dequant_type));
     //}
@@ -1109,10 +1170,17 @@ extern "C" IQK_API bool iqk_mul_mat_moe(long Nx, long Ny, long ne00, int ne11,
             this_info.s += ix;
             int this_nrc_x = ix + k_x_step <= nrc_x ? k_x_step : nrc_x - ix;
             if (f.size() < row_size_qx*this_nrc_x) f.resize(row_size_qx*this_nrc_x);
-            if (!iqk_convert_repack(typeA, ne00, (const char *)A + (first_x + ix)*strideA, strideA, f.data(), ne00, this_nrc_x)) {
+            if (f8_q80) {
+                convert_f8_q80(dequant_type, typeA, ne00, (const char *)A + (first_x + ix)*strideA, strideA, f.data(), this_nrc_x);
+            } else if (!iqk_convert_repack(typeA, ne00, (const char *)A + (first_x + ix)*strideA, strideA, f.data(), ne00, this_nrc_x)) {
                 GGML_ABORT("Fatal error");
             }
+            if (typeA == GGML_TYPE_F8_E4M3_KS && !f8_q80) {
+                mul_mat_f8_ks_repacked(mm, ne00, f.data(), row_size_qx,
+                        (const char *)A + (first_x + ix)*strideA, strideA, this_info, this_nrc_x, Ny);
+            } else {
             mm.mul_mat_NxM(ne00, f.data(), row_size_qx, this_info, this_nrc_x, Ny);
+        }
         }
 
         return true;
@@ -1152,7 +1220,8 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int n
     MulMat mm;
 
     auto etypeA = ggml_type(typeA);
-    if (auto dequant_type = MulMat::is_dequant_better(etypeA, Ny); dequant_type != etypeA) {
+    const bool f8_q80 = is_f8_q80(typeA, typeB);
+    if (auto dequant_type = f8_q80 ? f8_q80_type(Nx, Ny) : typeA == GGML_TYPE_F8_E4M3_KS ? etypeA : MulMat::is_dequant_better(etypeA, Ny); dequant_type != etypeA) {
         if (MulMat::prepare(dequant_type, typeB, ne00, mm, Ny)) {
 
             constexpr int k_x_step = 64;
@@ -1169,11 +1238,16 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int n
                 if (f.size() < 2*row_size_qx*nrc_x) f.resize(2*row_size_qx*nrc_x);
                 auto Xu = f.data();
                 auto Xg = f.data() + row_size_qx*nrc_x;
+                if (f8_q80) {
+                    convert_f8_q80(dequant_type, typeA, ne00, (const char *)Aup   + ix*strideA, strideA, Xu, nrc_x);
+                    convert_f8_q80(dequant_type, typeA, ne00, (const char *)Agate + ix*strideA, strideA, Xg, nrc_x);
+                } else {
                 if (!iqk_convert_repack(typeA, ne00, (const char *)Aup   + ix*strideA, strideA, Xu, ne00, nrc_x)) {
                     GGML_ABORT("Fatal error");
                 }
                 if (!iqk_convert_repack(typeA, ne00, (const char *)Agate + ix*strideA, strideA, Xg, ne00, nrc_x)) {
                     GGML_ABORT("Fatal error");
+                }
                 }
                 auto up_b   = up_b_c   ? (const float *)up_b_c + ix : nullptr;
                 auto gate_b = gate_b_c ? (const float *)gate_b_c + ix : nullptr;
@@ -1214,6 +1288,9 @@ bool MulMat::prepare(int typeA, int typeB, int ne00, MulMat& mm, int Ny) {
     (void)Ny;
 
     switch (typeA) {
+        case GGML_TYPE_F8_E4M3_KS:
+        case GGML_TYPE_F8_E4M3_B128:
+            return iqk_set_kernels_f8(typeA, typeB, mm.funcs);
         case GGML_TYPE_F16:
         case GGML_TYPE_F32:
         case GGML_TYPE_BF16:
@@ -1329,6 +1406,9 @@ namespace {
 bool MulMat::prepare(int typeA, int typeB, int ne00, MulMat& m, int /*Ny*/) {
 
     switch (typeA) {
+        case GGML_TYPE_F8_E4M3_KS:
+        case GGML_TYPE_F8_E4M3_B128:
+            return iqk_set_kernels_f8(typeA, typeB, m.funcs);
         case GGML_TYPE_F16:
         case GGML_TYPE_BF16:
         case GGML_TYPE_F32:
@@ -1396,6 +1476,7 @@ bool MulMat::prepare(int typeA, int typeB, int ne00, MulMat& m, int /*Ny*/) {
         case GGML_TYPE_Q8_1:
         case GGML_TYPE_IQ4_NL_R4:
         case GGML_TYPE_MXFP4:
+        case GGML_TYPE_MXFP4_R8:
         case GGML_TYPE_NVFP4_KS:
         case GGML_TYPE_IQ4_KS_R16:
         case GGML_TYPE_IQ5_KS_R16:
@@ -1673,6 +1754,20 @@ void iqk_topk_moe(int n_experts, int n_experts_used, int nrows, const float * lo
 
 #ifdef GGML_IQK_FLASH_ATTENTION
 
+static inline bool iqk_fa_shape_supported(int Dk, int Dv) {
+    return (Dk == 576 && Dv == 512) ||
+           (Dk == 512 && Dv == 512) ||
+           (Dk == 320 && Dv == 256) ||
+           (Dk == 192 && Dv == 128) ||
+           (Dk == 192 && Dv == 192) ||
+           (Dk == 256 && Dv == 256) ||
+           (Dk == 128 && Dv == 128) ||
+           (Dk ==  96 && Dv ==  96) ||
+           (Dk ==  64 && Dv ==  64);
+}
+
+static const ggml_fp16_t iqk_fp16_neg_inf = 0xfc00; // -INFINITY in IEEE-754 half
+
 void * iqk_repack_k(int int_type_k, int nek0, int nek1, int nek2, int nek3, long nbk1, long nbk2, long nbk3,
         const void * data, void * work, int ith, int nth, int& repacked_type, uint64_t& row_size) {
     repacked_type = int_type_k;
@@ -1786,6 +1881,76 @@ void * iqk_repack_k(int int_type_k, int nek0, int nek1, int nek2, int nek3, long
 #include "iqk_flash_impl.h"
 #include "fa/iqk_fa_templates.h"
 
+namespace {
+bool iqk_flash_attn_impl_nomask(int int_type_k, int int_type_v,
+        int Dk, int Dv, int nq1, int nk1,
+        int stride_q, int stride_k, int stride_v, int stride_qkv,
+        const float * q, const void * k, const void * v,
+        const float * sinksf, int sink_stride,
+        float scale, float softcap, float * qkv,
+        float * M, float * S, const IQKRelBias & bias) {
+    static thread_local std::vector<ggml_fp16_t> zero_mask;
+    static thread_local std::vector<ggml_fp16_t> mask_pad;
+    static thread_local std::vector<char> kv_pad;
+    static thread_local int last_mask_nk1 = -1;
+
+    const void * mask = nullptr;
+    if (nk1%32 == 0) {
+        const int n = std::max(nk1, 256);
+        if ((int)zero_mask.size() < n) zero_mask.assign(n, 0);
+        mask = zero_mask.data();
+    } else {
+        if (int_type_k < 0 || int_type_k >= GGML_TYPE_COUNT ||
+            int_type_v < 0 || int_type_v >= GGML_TYPE_COUNT) return false;
+        const auto type_k = ggml_type(int_type_k);
+        const auto type_v = ggml_type(int_type_v);
+        if (type_k == GGML_TYPE_Q8_0_R8 || type_v == GGML_TYPE_Q8_0_R8) return false;
+        const int bs_k = ggml_blck_size(type_k);
+        const int bs_v = ggml_blck_size(type_v);
+        if (bs_k <= 0 || bs_v <= 0 || Dk%bs_k != 0 || Dv%bs_v != 0) return false;
+
+        const int nk_pad = 32*((nk1 + 31)/32);
+        const size_t row_k = ggml_row_size(type_k, Dk);
+        const size_t row_v = ggml_row_size(type_v, Dv);
+        kv_pad.resize(nk_pad*row_k + nk_pad*row_v + 127);
+        auto kp = (char *)(((uintptr_t)kv_pad.data() + 63) & ~(uintptr_t)63);
+        auto vp = (char *)(((uintptr_t)(kp + nk_pad*row_k) + 63) & ~(uintptr_t)63);
+        if (stride_k == (int)row_k) {
+            std::memcpy(kp, k, (size_t)nk1*row_k);
+        } else {
+            for (int i = 0; i < nk1; ++i) {
+                std::memcpy(kp + i*row_k, (const char *)k + i*stride_k, row_k);
+            }
+        }
+        if (stride_v == (int)row_v) {
+            std::memcpy(vp, v, (size_t)nk1*row_v);
+        } else {
+            for (int i = 0; i < nk1; ++i) {
+                std::memcpy(vp + i*row_v, (const char *)v + i*stride_v, row_v);
+            }
+        }
+        std::memset(kp + nk1*row_k, 0, (nk_pad - nk1)*row_k);
+        std::memset(vp + nk1*row_v, 0, (nk_pad - nk1)*row_v);
+        if (last_mask_nk1 != nk1) {
+            mask_pad.resize(nk_pad);
+            std::memset(mask_pad.data(), 0, (size_t)nk1*sizeof(ggml_fp16_t));
+            std::fill(mask_pad.begin() + nk1, mask_pad.end(), iqk_fp16_neg_inf);
+            last_mask_nk1 = nk1;
+        }
+        k = kp;
+        v = vp;
+        nk1 = nk_pad;
+        stride_k = (int)row_k;
+        stride_v = (int)row_v;
+        mask = mask_pad.data();
+    }
+
+    return iqk_flash_attn_impl(int_type_k, int_type_v, Dk, Dv, nq1, nk1,
+            stride_q, stride_k, stride_v, 0, stride_qkv,
+            q, k, v, mask, sinksf, sink_stride, scale, softcap, qkv, M, S, bias);
+}
+}
+
 bool iqk_flash_attn_impl(int int_type_k,         // type of k
                          int int_type_v,         // type of v
                          int Dk,                 // K head size
@@ -1806,9 +1971,24 @@ bool iqk_flash_attn_impl(int int_type_k,         // type of k
                          float         scale,    // scale applied before softmax
                          float         softcap,  // if > 0, a "soft-cap" operation is applied before softmax
                          float       * qkv,      // v*softmax(scale*(k*q))
-                         float * M, float * S) {
+                         float * M, float * S, const IQKRelBias & bias) {
 
-    if (!mask || nk1%32 != 0) return false; // the implementation assumes mask is not null and nk is a multiple of 32
+    if (nk1 <= 0) return false;
+    if (!iqk_fa_shape_supported(Dk, Dv)) return false;
+
+    if (bias.rs) {
+        if (!mask || nk1%32 != 0 || Dk != 128 || Dv != 128) return false;
+        return iqk_fa_128_128_bias(int_type_k, int_type_v, nq1, nk1, stride_q, stride_k, stride_v, stride_m, stride_qkv,
+                q, k, v, mask, scale, softcap, qkv, sinksf, sink_stride, M, S, bias);
+    }
+
+    if (mask && nk1%32 != 0) return false;
+
+    if (!mask) {
+        return iqk_flash_attn_impl_nomask(int_type_k, int_type_v, Dk, Dv, nq1, nk1,
+                stride_q, stride_k, stride_v, stride_qkv, q, k, v,
+                sinksf, sink_stride, scale, softcap, qkv, M, S, bias);
+    }
 
     if (Dk == 576 && Dv == 512) {
         return iqk_fa_576_512(int_type_k, int_type_v, nq1, nk1, stride_q, stride_k, stride_v, stride_m, stride_qkv,
@@ -1891,8 +2071,10 @@ void iqk_fused_delta_net_neon_impl(int n_heads, int gqa_ratio, int repeat_type, 
         const int out_token_stride    = head_dim * n_heads;
 
         float * state = state_out + state_head_offset;
+        if (state_out != state_in) {
         for (int i = 0; i < head_dim * head_dim; ++i) {
             state[i] = state_in[state_head_offset + i];
+        }
         }
 
         for (int t = 0; t < n_tokens; ++t) {
@@ -1970,6 +2152,111 @@ void iqk_fused_delta_net_neon_impl(int n_heads, int gqa_ratio, int repeat_type, 
     }
 }
 #endif
+#if defined __AVX2__ && !defined __AVX512F__
+// Prompt processing: split the work over (head, block of kRows state rows) instead of over heads only. The rows
+// of the state are independent, so the result does not change. This gives more tasks than heads when there are
+// many threads, and the kRows x head_dim slice of the state, copied into a contiguous buffer, stays in L1.
+template <int head_dim>
+IQK_NOINLINE void iqk_fused_delta_net_rows(int n_heads, int gqa_ratio, int repeat_type, int n_tokens, int n_seqs,
+        size_t vnb1, size_t vnb2, size_t vnb3,
+        const float * q_data, const float * k_data, const float * v_data, const float * g_data, const float * beta_data,
+        const float * state_in, float * out_data, float * state_out, int ith, int nth) {
+    constexpr int kRows = 32;
+    static_assert(head_dim % kRows == 0);
+    constexpr int nblock = head_dim/kRows;
+    const int ntask = n_heads * n_seqs * nblock;
+    const int tasks_per_thread = (ntask + nth - 1)/nth;
+    const int first = ith*tasks_per_thread;
+    const int last  = std::min(ntask, first + tasks_per_thread);
+
+    const float scale = 1.0f / sqrtf((float) head_dim);
+
+    float S[head_dim*kRows];
+    float v_new_buf[kRows];
+    float v_prime[kRows], out_val[kRows];
+
+    for (int task = first; task < last; ++task) {
+        const int h_idx = task / nblock;
+        const int r0    = (task % nblock) * kRows;
+        const int batch_idx = h_idx / n_heads;
+        const int head_idx  = h_idx % n_heads;
+        const int head_idx_kq = repeat_type == 0 ? head_idx / gqa_ratio : head_idx % (n_heads/gqa_ratio);
+
+        const int qkv_head_offset_kq  = batch_idx * (head_dim * n_tokens * n_heads/gqa_ratio) + head_idx_kq * (head_dim * n_tokens);
+        const int qkv_token_stride = head_dim;
+        const int g_batch_offset   = batch_idx * n_tokens * n_heads;
+        const int state_head_offset = batch_idx * (head_dim * head_dim * n_heads) + head_idx * (head_dim * head_dim);
+        const int out_head_offset  = batch_idx * (head_dim * n_heads * n_tokens) + head_idx * head_dim + r0;
+        const int out_token_stride = head_dim * n_heads;
+
+        for (int col = 0; col < head_dim; ++col) {
+            std::memcpy(S + col*kRows, state_in + state_head_offset + col*head_dim + r0, kRows*sizeof(float));
+        }
+
+        for (int t = 0; t < n_tokens; ++t) {
+            const float * q_t = q_data + qkv_head_offset_kq + t * qkv_token_stride;
+            const float * k_t = k_data + qkv_head_offset_kq + t * qkv_token_stride;
+            const float * v_t = v_data + batch_idx * vnb3 + head_idx * vnb2 + t * vnb1 + r0;
+
+            const float g_val    = g_data[g_batch_offset + t * n_heads + head_idx];
+            const float beta_raw = beta_data[g_batch_offset + t * n_heads + head_idx];
+
+            auto vqksum = _mm256_setzero_ps();
+            for (int i = 0; i < head_dim; i += 8) {
+                auto vq = _mm256_loadu_ps(q_t + i);
+                auto vk = _mm256_loadu_ps(k_t + i);
+                vqksum = _mm256_fmadd_ps(vk, vq, vqksum);
+            }
+            const float kq_sum = hsum_float_8(vqksum);
+
+            const float beta_val = 1.0f / (1.0f + expf(-beta_raw));
+            const float decay    = expf(fminf(g_val, 50.0f));
+
+            float attn_score = kq_sum * scale;
+
+            float * out_t = out_data + out_head_offset + t * out_token_stride;
+
+            std::memset(v_prime, 0, kRows*sizeof(float));
+            std::memset(out_val, 0, kRows*sizeof(float));
+            for (int col = 0; col < head_dim; ++col) {
+                const float k_col = k_t[col];
+                const float q_col = q_t[col];
+                for (int row = 0; row < kRows; ++row) {
+                    const float s = S[row + col * kRows];
+                    v_prime[row] += s * k_col;
+                    out_val[row] += s * q_col;
+                }
+            }
+            for (int row = 0; row < kRows; ++row) {
+                const float v_new = v_t[row] * beta_val - v_prime[row] * beta_val * decay;
+                v_new_buf[row] = v_new;
+                out_t[row] = out_val[row] * decay * scale + v_new * attn_score;
+            }
+
+            auto vd = _mm256_set1_ps(decay);
+            auto vmin = _mm256_set1_ps(-1e6f);
+            auto vmax = _mm256_set1_ps( 1e6f);
+            for (int col = 0; col < head_dim; ++col) {
+                auto vk = _mm256_set1_ps(k_t[col]);
+                for (int row = 0; row < kRows; row += 8) {
+                    auto vs = _mm256_loadu_ps(S + col * kRows + row);
+                    auto vn = _mm256_loadu_ps(v_new_buf + row);
+                    vs = _mm256_fmadd_ps(vn, vk, _mm256_mul_ps(vs, vd));
+                    auto mask_l = _mm256_cmp_ps(vs, vmin, _CMP_LT_OQ);
+                    auto mask_u = _mm256_cmp_ps(vs, vmax, _CMP_GT_OQ);
+                    vs = _mm256_or_ps(_mm256_and_ps(mask_l, vmin), _mm256_andnot_ps(mask_l, vs));
+                    vs = _mm256_or_ps(_mm256_and_ps(mask_u, vmax), _mm256_andnot_ps(mask_u, vs));
+                    _mm256_storeu_ps(S + col * kRows + row, vs);
+                }
+            }
+        }
+
+        for (int col = 0; col < head_dim; ++col) {
+            std::memcpy(state_out + state_head_offset + col*head_dim + r0, S + col*kRows, kRows*sizeof(float));
+        }
+    }
+}
+#endif
 template <int head_dim>
 void iqk_fused_delta_net_impl(int n_heads, int gqa_ratio, int repeat_type, int n_tokens, int n_seqs,
         size_t vnb1, size_t vnb2, size_t vnb3,
@@ -1979,6 +2266,13 @@ void iqk_fused_delta_net_impl(int n_heads, int gqa_ratio, int repeat_type, int n
     iqk_fused_delta_net_neon_impl<head_dim>(n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3,
             q_data, k_data, v_data, g_data, beta_data, state_in, out_data, state_out, saved_steps, state_step_stride, ith, nth);
     return;
+#endif
+#if defined __AVX2__ && !defined __AVX512F__
+    if (n_tokens >= 32 && !saved_steps) {
+        iqk_fused_delta_net_rows<head_dim>(n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3,
+                q_data, k_data, v_data, g_data, beta_data, state_in, out_data, state_out, ith, nth);
+        return;
+    }
 #endif
     const int total_heads = n_heads * n_seqs;
     const int heads_per_thread = (total_heads + nth - 1) / nth;
@@ -2011,8 +2305,10 @@ void iqk_fused_delta_net_impl(int n_heads, int gqa_ratio, int repeat_type, int n
         const int out_token_stride = head_dim * n_heads;
 
         float * state = state_out + state_head_offset;
+        if (state_out != state_in) {
         for (int i = 0; i < head_dim * head_dim; ++i) {
             state[i] = state_in[state_head_offset + i];
+        }
         }
 
         for (int t = 0; t < n_tokens; ++t) {

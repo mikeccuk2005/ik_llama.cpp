@@ -23,6 +23,7 @@
 
 #include <cassert>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -310,6 +311,7 @@ struct clip_model {
 
     // embeddings
     ggml_tensor * class_embedding = nullptr;
+    ggml_tensor * class_position_embedding = nullptr; // inkling2v
     ggml_tensor * patch_embeddings_0 = nullptr;
     ggml_tensor * patch_embeddings_1 = nullptr;  // second Conv2D kernel when we decouple Conv3D along temporal dimension (Qwen2VL)
     ggml_tensor * patch_bias = nullptr;
@@ -442,6 +444,12 @@ struct clip_model {
     ggml_tensor * mm_eoi = nullptr;
 
     // gemma4
+    ggml_tensor * patch_norm_1_w = nullptr;
+    ggml_tensor * patch_norm_1_b = nullptr;
+    ggml_tensor * patch_norm_2_w = nullptr;
+    ggml_tensor * patch_norm_2_b = nullptr;
+    ggml_tensor * patch_norm_3_w = nullptr;
+    ggml_tensor * patch_norm_3_b = nullptr;
     ggml_tensor * std_bias = nullptr;
     ggml_tensor * std_scale = nullptr;
     // Gemma4ClippableLinear
@@ -682,6 +690,53 @@ struct clip_graph {
         // build the graph
         ggml_build_forward_expand(gf, cur);
 
+        return gf;
+    }
+
+    // inkling2v: CLS ViT + 2D RoPE, 2x2 merge, GELU-ERF projector
+    ggml_cgraph * build_inkling2v() {
+        GGML_ASSERT(model.class_embedding);
+        GGML_ASSERT(model.class_position_embedding);
+        GGML_ASSERT(model.position_embeddings);
+
+        const int n_pos = n_patches + 1;
+
+        // CLS at (0,0), patches 1-indexed
+        ggml_tensor * pos_w = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pos);
+        ggml_set_name(pos_w, "pos_w");
+        ggml_set_input(pos_w);
+
+        ggml_tensor * pos_h = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pos);
+        ggml_set_name(pos_h, "pos_h");
+        ggml_set_input(pos_h);
+
+        ggml_tensor * cur = build_inp();
+        cb(cur, "patch_embd", -1);
+        cur = ggml_add(ctx0, cur, resize_position_embeddings(GGML_SCALE_MODE_BILINEAR));
+
+        ggml_tensor * cls = ggml_add(ctx0, model.class_embedding, model.class_position_embedding);
+        cur = ggml_concat(ctx0, ggml_reshape_2d(ctx0, cls, n_embd, 1), cur, 1);
+        cb(cur, "embeddings", -1);
+
+        auto add_pos = [&](ggml_tensor * x, const clip_layer &) {
+            return build_rope_2d(ctx0, x, pos_w, pos_h, hparams.rope_theta, false);
+        };
+
+        cur = build_vit(cur, n_pos, NORM_TYPE_NORMAL, hparams.ffn_op, nullptr, add_pos);
+        cb(cur, "encoder_out", -1);
+
+        // drop CLS
+        cur = ggml_view_2d(ctx0, cur, n_embd, n_patches, cur->nb[1], cur->nb[1]);
+        cur = build_patch_merge_permute(cur, hparams.n_merge);
+        cur = build_ffn(cur,
+            model.mm_1_w, model.mm_1_b,
+            nullptr, nullptr,
+            model.mm_2_w, model.mm_2_b,
+            FFN_GELU_ERF,
+            -1);
+        cb(cur, "projected", -1);
+
+        ggml_build_forward_expand(gf, cur);
         return gf;
     }
 
@@ -1700,32 +1755,10 @@ struct clip_graph {
         ggml_set_name(inp, "inp");
         // note: no patch bias
 
-        ggml_tensor * pos_x = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_patches);
-        ggml_set_name(pos_x, "pos_x");
-        ggml_set_input(pos_x);
-
-        ggml_tensor * pos_y = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_patches);
-        ggml_set_name(pos_y, "pos_y");
-        ggml_set_input(pos_y);
-
-        {
-            const int64_t pos_size = model.position_embeddings->ne[1];
-            const size_t  nb1      = ggml_row_size(model.position_embeddings->type, n_embd);
-
-            // positional embeddings are stored as lookup tables (one for x, one for y)
-            ggml_tensor * tbl_x = ggml_view_2d(ctx0, model.position_embeddings,
-                    n_embd, pos_size, nb1, 0);
-            ggml_tensor * tbl_y = ggml_view_2d(ctx0, model.position_embeddings,
-                    n_embd, pos_size, nb1, pos_size * nb1);
-
-            // ggml_get_rows: [n_embd, n_patches]
-            ggml_tensor * emb_x = ggml_get_rows(ctx0, tbl_x, pos_x);
-            ggml_tensor * emb_y = ggml_get_rows(ctx0, tbl_y, pos_y);
-
-            inp = ggml_add(ctx0, inp, emb_x);
-            inp = ggml_add(ctx0, inp, emb_y);
-            cb(inp, "pos_embd", -1);
-        }
+        ggml_tensor * pos_x = nullptr;
+        ggml_tensor * pos_y = nullptr;
+        build_2d_pos_inputs(&pos_x, &pos_y);
+        inp = build_2d_pos_emb(inp, pos_x, pos_y);
 
         // similar to build_rope_2d, but use neox ordering
         auto add_pos = [&](ggml_tensor * cur, const clip_layer &) {
@@ -1814,6 +1847,63 @@ struct clip_graph {
 
         // Gemma4MultimodalEmbedder
         cur = build_mm_gemma4(model.mm_input_proj_w, cur);
+        cb(cur, "projected", -1);
+
+        ggml_build_forward_expand(gf, cur);
+        return gf;
+    }
+
+    // Gemma4 unified vision (encoder-free)
+    ggml_cgraph * build_gemma4uv() {
+        ggml_tensor * inp_raw = build_inp_raw();
+
+        // pytorch LayerNorm eps
+        const float eps = 1e-5f;
+
+        ggml_tensor * inp = nullptr;
+        {
+            // conv_2d can't be used: norm goes after im2col
+            inp = build_unfold_patches(inp_raw, patch_size);
+            // [patch*patch*c, n_w, n_h]
+
+            inp = ggml_reshape_2d(ctx0, inp, inp->ne[0], inp->ne[1] * inp->ne[2] * inp->ne[3]);
+            inp = build_norm(inp, model.patch_norm_1_w, model.patch_norm_1_b, NORM_TYPE_NORMAL, eps, -1);
+            // [patch*patch*c, n_patches]
+
+            inp = ggml_mul_mat(ctx0, model.patch_embeddings_0, inp);
+            ggml_mul_mat_set_prec(inp, GGML_PREC_F32); // avoid F16 overflow on GPU (#24146)
+            inp = ggml_add(ctx0, inp, model.patch_bias);
+            // [n_embd, n_patches]
+
+            inp = build_norm(inp, model.patch_norm_2_w, model.patch_norm_2_b, NORM_TYPE_NORMAL, eps, -1);
+        }
+
+        ggml_tensor * pos_x = nullptr;
+        ggml_tensor * pos_y = nullptr;
+        build_2d_pos_inputs(&pos_x, &pos_y);
+        inp = build_2d_pos_emb(inp, pos_x, pos_y);
+
+        // pos norm
+        inp = build_norm(inp, model.patch_norm_3_w, model.patch_norm_3_b, NORM_TYPE_NORMAL, eps, -1);
+
+        // multimodal embedder: pre-projection RMSNorm
+        ggml_tensor * cur = ggml_rms_norm(ctx0, inp, hparams.eps);
+        cur = ggml_mul_mat(ctx0, model.mm_input_proj_w, cur);
+        ggml_mul_mat_set_prec(cur, GGML_PREC_F32); // avoid F16 overflow on GPU (#24146)
+        cb(cur, "projected", -1);
+
+        ggml_build_forward_expand(gf, cur);
+        return gf;
+    }
+
+    // Gemma4 unified audio (encoder-free)
+    ggml_cgraph * build_gemma4ua() {
+        ggml_tensor * inp = build_inp_raw(1);
+
+        auto cur = ggml_cont(ctx0, ggml_permute(ctx0, inp, 1, 0, 2, 3));
+        // pre-projection RMSNorm
+        cur = ggml_rms_norm(ctx0, cur, hparams.eps);
+        cur = ggml_mul_mat(ctx0, model.mm_input_proj_w, cur);
         cb(cur, "projected", -1);
 
         ggml_build_forward_expand(gf, cur);
@@ -1988,9 +2078,7 @@ struct clip_graph {
 
         // Llama4UnfoldConvolution
         {
-            ggml_tensor * kernel = ggml_reshape_4d(ctx0, model.patch_embeddings_0,
-                                                    patch_size, patch_size, 3, n_embd);
-            inp = ggml_im2col(ctx0, kernel, inp, patch_size, patch_size, 0, 0, 1, 1, true, inp->type);
+            inp = build_unfold_patches(inp, patch_size);
             inp = ggml_mul_mat(ctx0, model.patch_embeddings_0, inp);
             inp = ggml_reshape_2d(ctx0, inp, n_embd, n_patches);
             cb(inp, "patch_conv", -1);
@@ -3028,6 +3116,39 @@ private:
         return inp_raw;
     }
 
+    // unfold image into patch columns
+    ggml_tensor * build_unfold_patches(ggml_tensor * inp, int patch_sz) {
+        ggml_tensor * kernel = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, patch_sz, patch_sz, inp->ne[2]);
+        return ggml_im2col(ctx0, kernel, inp, patch_sz, patch_sz, 0, 0, 1, 1, true, inp->type);
+    }
+
+    // 2D position inputs
+    void build_2d_pos_inputs(ggml_tensor ** pos_x, ggml_tensor ** pos_y) {
+        *pos_x = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_patches);
+        ggml_set_name(*pos_x, "pos_x");
+        ggml_set_input(*pos_x);
+
+        *pos_y = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_patches);
+        ggml_set_name(*pos_y, "pos_y");
+        ggml_set_input(*pos_y);
+    }
+
+    // learned 2D position embeddings
+    ggml_tensor * build_2d_pos_emb(ggml_tensor * cur, ggml_tensor * pos_x, ggml_tensor * pos_y) {
+        const int64_t pos_size = model.position_embeddings->ne[1];
+        const size_t  nb1      = ggml_row_size(model.position_embeddings->type, n_embd);
+
+        // x/y lookup tables
+        ggml_tensor * tbl_x = ggml_view_2d(ctx0, model.position_embeddings, n_embd, pos_size, nb1, 0);
+        ggml_tensor * tbl_y = ggml_view_2d(ctx0, model.position_embeddings, n_embd, pos_size, nb1, pos_size * nb1);
+
+        // [n_embd, n_patches]
+        cur = ggml_add(ctx0, cur, ggml_get_rows(ctx0, tbl_x, pos_x));
+        cur = ggml_add(ctx0, cur, ggml_get_rows(ctx0, tbl_y, pos_y));
+        cb(cur, "pos_embd", -1);
+        return cur;
+    }
+
     ggml_tensor * build_norm(
             ggml_tensor * cur,
             ggml_tensor * mw,
@@ -3429,6 +3550,10 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
             {
                 res = graph.build_glm4v();
             } break;
+        case PROJECTOR_TYPE_INKLING2V:
+            {
+                res = graph.build_inkling2v();
+            } break;
         case PROJECTOR_TYPE_QWEN3VL:
             {
                 res = graph.build_qwen3vl();
@@ -3444,6 +3569,14 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
         case PROJECTOR_TYPE_GEMMA4V:
             {
                 res = graph.build_gemma4();
+            } break;
+        case PROJECTOR_TYPE_GEMMA4UV:
+            {
+                res = graph.build_gemma4uv();
+            } break;
+        case PROJECTOR_TYPE_GEMMA4UA:
+            {
+                res = graph.build_gemma4ua();
             } break;
         case PROJECTOR_TYPE_MINICPMV:
             {
@@ -3905,6 +4038,15 @@ struct clip_model_loader {
                             LOG_WRN("%s: more info: https://github.com/ggml-org/llama.cpp/issues/16842\n\n", __func__);
                         }
                     } break;
+                case PROJECTOR_TYPE_INKLING2V:
+                    {
+                        hparams.ffn_op = FFN_GELU_ERF;
+                        log_ffn_op = "gelu_erf";
+                        get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge);
+                        hparams.rope_theta = 10000.0f;
+                        hparams.set_limit_image_tokens(1, 4096);
+                        hparams.set_warmup_n_tokens(32*32); // avoid OOM on warmup
+                    } break;
                 case PROJECTOR_TYPE_GLM4V:
                     {
                         hparams.rope_theta = 10000.0f;
@@ -3942,6 +4084,25 @@ struct clip_model_loader {
                         // @ngxson : the model performs quite poor with small images, we need to bump minimum image tokens to 40 to avoid that
                         hparams.set_limit_image_tokens(252, 280);
                         hparams.set_warmup_n_tokens(256); // avoid OOM on warmup
+                    } break;
+                case PROJECTOR_TYPE_GEMMA4UV:
+                    {
+                        hparams.rope_theta = 100.0f;
+                        hparams.ffn_op = FFN_GELU;
+                        log_ffn_op = "gelu";
+                        hparams.n_merge = 3; // pooling kernel
+                        get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge, false);
+                        // patch = patch_size * n_merge
+                        hparams.patch_size *= hparams.n_merge;
+                        hparams.n_merge = 1;
+                        hparams.set_limit_image_tokens(70, 1120);
+                        hparams.set_warmup_n_tokens(256);
+                    } break;
+                case PROJECTOR_TYPE_GEMMA4UA:
+                    {
+                        // 640 raw samples per token (40 ms @ 16 kHz); GGUF value is a hint
+                        hparams.n_mel_bins = 640;
+                        hparams.eps = 1e-6f;
                     } break;
                 case PROJECTOR_TYPE_LLAMA4:
                     {
@@ -4183,6 +4344,19 @@ struct clip_model_loader {
         }
 
         switch (model.proj_type) {
+            case PROJECTOR_TYPE_INKLING2V:
+                {
+                    // from the generic path
+                    if (!model.class_embedding || !model.position_embeddings || !model.pre_ln_w || !model.pre_ln_b) {
+                        throw std::runtime_error(string_format(
+                            "%s: inkling2v: missing class_embd, position_embd or pre_ln\n", __func__));
+                    }
+                    model.class_position_embedding = get_tensor(TN_CLASS_POS_EMBD);
+                    model.mm_1_w = get_tensor(string_format(TN_LLAVA_PROJ, 1, "weight"));
+                    model.mm_1_b = get_tensor(string_format(TN_LLAVA_PROJ, 1, "bias"), false);
+                    model.mm_2_w = get_tensor(string_format(TN_LLAVA_PROJ, 2, "weight"));
+                    model.mm_2_b = get_tensor(string_format(TN_LLAVA_PROJ, 2, "bias"), false);
+                } break;
             case PROJECTOR_TYPE_MLP:
             case PROJECTOR_TYPE_MLP_NORM:
                 {
@@ -4344,6 +4518,22 @@ struct clip_model_loader {
                             };
                         }
                     }
+                } break;
+            case PROJECTOR_TYPE_GEMMA4UV:
+                {
+                    // encoder-free: patches + norms + linear
+                    model.patch_norm_1_w = get_tensor(string_format(TN_PATCH_NORM, 1, "weight"));
+                    model.patch_norm_1_b = get_tensor(string_format(TN_PATCH_NORM, 1, "bias"));
+                    model.patch_norm_2_w = get_tensor(string_format(TN_PATCH_NORM, 2, "weight"));
+                    model.patch_norm_2_b = get_tensor(string_format(TN_PATCH_NORM, 2, "bias"));
+                    model.patch_norm_3_w = get_tensor(string_format(TN_PATCH_NORM, 3, "weight")); // pos norm
+                    model.patch_norm_3_b = get_tensor(string_format(TN_PATCH_NORM, 3, "bias"));
+                    model.mm_input_proj_w = get_tensor(TN_MM_INP_PROJ);
+                } break;
+            case PROJECTOR_TYPE_GEMMA4UA:
+                {
+                    // encoder-free: linear projection
+                    model.mm_input_proj_w = get_tensor(string_format(TN_A_MM_INP_PROJ, "weight"));
                 } break;
             case PROJECTOR_TYPE_IDEFICS3:
                 {
@@ -5366,6 +5556,60 @@ bool clip_image_preprocess(struct clip_ctx * ctx, const clip_image_u8 * img, str
     auto & params = ctx->model.hparams;
 
     switch (ctx->proj_type()) {
+        case PROJECTOR_TYPE_INKLING2V:
+            {
+                // pad to a multiple of patch_size * n_merge; black = -1.0
+                const int align = params.patch_size * params.n_merge;
+                GGML_ASSERT(align > 0);
+
+                const clip_image_u8 * src = img;
+                clip_image_u8 resized;
+                if (params.image_max_pixels > 0 &&
+                        (int64_t) CLIP_ALIGN(original_size.width,  align) *
+                        (int64_t) CLIP_ALIGN(original_size.height, align) > params.image_max_pixels) {
+                    // direct bicubic resize, like the reference
+                    const clip_image_size new_size = img_tool::calc_size_preserved_ratio(
+                        original_size, align, 1, params.image_max_pixels);
+                    img_tool::resize(*img, resized, new_size, img_tool::RESIZE_ALGO_BICUBIC, false);
+                    src = &resized;
+                }
+
+                const int width  = CLIP_ALIGN(src->nx, align);
+                const int height = CLIP_ALIGN(src->ny, align);
+
+                // fused rescale + normalize to [-1, 1]
+                const float mean[3] = {params.image_mean[0] * 255.0f,
+                                       params.image_mean[1] * 255.0f,
+                                       params.image_mean[2] * 255.0f};
+                const float std[3]  = {params.image_std[0] * 255.0f,
+                                       params.image_std[1] * 255.0f,
+                                       params.image_std[2] * 255.0f};
+
+                clip_image_f32_ptr res(clip_image_f32_init());
+                res->nx = width;
+                res->ny = height;
+                res->buf.resize((size_t) width * height * 3);
+
+                for (int y = 0; y < height; ++y) {
+                    float * dst_row = res->buf.data() + (size_t) y * width * 3;
+                    const int x_end = y < src->ny ? std::min(width, src->nx) : 0;
+                    if (x_end > 0) {
+                        const uint8_t * src_row = src->buf.data() + (size_t) y * src->nx * 3;
+                        for (int x = 0; x < x_end; ++x) {
+                            for (int c = 0; c < 3; ++c) {
+                                dst_row[x * 3 + c] = (src_row[x * 3 + c] - mean[c]) / std[c];
+                            }
+                        }
+                    }
+                    // black padding
+                    for (int i = x_end * 3; i < width * 3; ++i) {
+                        dst_row[i] = -1.0f;
+                    }
+                }
+
+                res_imgs->entries.push_back(std::move(res));
+            } break;
+
         case PROJECTOR_TYPE_MINICPMV:
             {
                 auto const inst = llava_uhd::get_slice_instructions(ctx, original_size);
@@ -5387,6 +5631,7 @@ bool clip_image_preprocess(struct clip_ctx * ctx, const clip_image_u8 * img, str
         case PROJECTOR_TYPE_QWEN3VL:
         case PROJECTOR_TYPE_LING3VL:
         case PROJECTOR_TYPE_GEMMA4V:
+        case PROJECTOR_TYPE_GEMMA4UV:
         case PROJECTOR_TYPE_MINIMAX_M3_VL:
         case PROJECTOR_TYPE_GLM4V:
             {
@@ -5913,6 +6158,7 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
         case PROJECTOR_TYPE_INTERNVL:
         case PROJECTOR_TYPE_LLAMA4:
         case PROJECTOR_TYPE_GEMMA4V:
+        case PROJECTOR_TYPE_GEMMA4UV:
             {
                 // both X and Y are downscaled by the scale factor
                 int scale_factor = ctx->model.hparams.n_merge;
@@ -5921,6 +6167,7 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
         case PROJECTOR_TYPE_LFM2:
         case PROJECTOR_TYPE_KIMIVL:
         case PROJECTOR_TYPE_KIMIK25:
+        case PROJECTOR_TYPE_INKLING2V:
             {
                 // dynamic size
                 int out_patch_size = params.patch_size * ctx->model.hparams.n_merge;
@@ -5940,6 +6187,11 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
                 } else {
                     n_patches = n_patches_y * n_patches_x;
                 }
+            } break;
+        case PROJECTOR_TYPE_GEMMA4UA:
+            {
+                // one raw frame per token
+                n_patches = img->nx;
             } break;
         case PROJECTOR_TYPE_VOXTRAL:
         case PROJECTOR_TYPE_ULTRAVOX:
@@ -6254,6 +6506,7 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
                 set_input_i32("positions", positions);
             } break;
         case PROJECTOR_TYPE_GEMMA4V:
+        case PROJECTOR_TYPE_GEMMA4UV:
             {
                 // set (col, row) patch positions for learned positional embedding
                 // what about image_size_height?
@@ -6265,6 +6518,22 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
                 }
                 set_input_i32("pos_x", pos_x);
                 set_input_i32("pos_y", pos_y);
+            } break;
+        case PROJECTOR_TYPE_INKLING2V:
+            {
+                // CLS at 0, patches 1-indexed
+                std::vector<int32_t> positions_w{0};
+                std::vector<int32_t> positions_h{0};
+                positions_w.reserve(n_pos);
+                positions_h.reserve(n_pos);
+                for (int y = 0; y < pos_h; ++y) {
+                    for (int x = 0; x < pos_w; ++x) {
+                        positions_w.push_back(x + 1);
+                        positions_h.push_back(y + 1);
+                    }
+                }
+                set_input_i32("pos_w", positions_w);
+                set_input_i32("pos_h", positions_h);
             } break;
         case PROJECTOR_TYPE_QWEN25VL:
             {
@@ -6522,6 +6791,10 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
                 }
                 set_input_i32("positions", positions);
             } break;
+        case PROJECTOR_TYPE_GEMMA4UA:
+            {
+                // no extra inputs
+            } break;
         default:
             GGML_ABORT("Unknown projector type");
     }
@@ -6594,6 +6867,8 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
         case PROJECTOR_TYPE_GEMMA3:
             return ctx->model.mm_input_proj_w->ne[0];
         case PROJECTOR_TYPE_GEMMA4V:
+        case PROJECTOR_TYPE_GEMMA4UV:
+        case PROJECTOR_TYPE_GEMMA4UA:
             return ctx->model.mm_input_proj_w->ne[1];
         case PROJECTOR_TYPE_IDEFICS3:
             return ctx->model.projection->ne[1];
@@ -6611,6 +6886,7 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
         case PROJECTOR_TYPE_KIMIK25:
         case PROJECTOR_TYPE_DEEPSEEK4V:
         case PROJECTOR_TYPE_DEEPSEEK41:
+        case PROJECTOR_TYPE_INKLING2V:
             return ctx->model.mm_2_w->ne[1];
         case PROJECTOR_TYPE_COGVLM:
         case PROJECTOR_TYPE_GLM4V:
@@ -6705,4 +6981,30 @@ void clip_image_f32_batch_add_mel(struct clip_image_f32_batch * batch, int n_mel
 
     batch->entries.push_back(clip_image_f32_ptr(audio));
     batch->is_audio = true;
+}
+
+int clip_get_audio_n_mel(const struct clip_ctx * ctx) {
+    return ctx->model.hparams.n_mel_bins;
+}
+
+int clip_get_image_max_tokens(const struct clip_ctx * ctx) {
+    const auto & hparams = ctx->model.hparams;
+    const int merge = hparams.n_merge == 0 ? 1 : hparams.n_merge;
+    const int patch_area = hparams.patch_size * hparams.patch_size * merge * merge;
+    return patch_area > 0 ? hparams.image_max_pixels / patch_area : 0;
+}
+
+void clip_set_image_max_tokens(struct clip_ctx * ctx, int n_tokens) {
+    auto & hparams = ctx->model.hparams;
+    const int merge = hparams.n_merge == 0 ? 1 : hparams.n_merge;
+    const int patch_area = hparams.patch_size * hparams.patch_size * merge * merge;
+    if (n_tokens <= 0 || patch_area <= 0) {
+        return;
+    }
+    hparams.custom_image_max_tokens = n_tokens;
+    hparams.image_max_pixels = n_tokens * patch_area;
+    if (hparams.image_min_pixels > hparams.image_max_pixels) {
+        hparams.image_min_pixels = hparams.image_max_pixels;
+    }
+    hparams.warmup_image_size = static_cast<int>(std::sqrt(hparams.image_max_pixels));
 }

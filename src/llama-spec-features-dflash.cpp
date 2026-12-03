@@ -252,8 +252,9 @@ bool llama_model_dflash_io_tensors_match(
         return false;
     }
 
+    const int32_t tok_rows = (int32_t) draft_model->tok_embd->ne[1];
     return (int32_t) draft_model->tok_embd->ne[0] == n_embd &&
-           (int32_t) draft_model->tok_embd->ne[1] == n_vocab &&
+           (tok_rows == n_vocab || tok_rows == (int32_t) draft_model->hparams.n_vocab_model) &&
            (int32_t) output->ne[0] == n_embd &&
            (int32_t) output->ne[1] == n_vocab;
 }
@@ -286,6 +287,10 @@ bool llama_model_share_dflash_io_tensors(
 
     if (draft_model->tok_embd == nullptr) {
         draft_model->tok_embd = target_model->tok_embd;
+    }
+
+    if (dflash2 && target_model->arch == LLM_ARCH_INKLING2_LOOP) {
+        draft_model->tok_norm = target_model->tok_norm;
     }
 
     if (draft_model->output == nullptr) {
@@ -485,6 +490,11 @@ bool llama_set_dflash_target_features_view(
 static bool llama_dflash_parse_layer_id(const struct ggml_tensor * tensor, int32_t & layer_id) {
     if (tensor == nullptr) {
         return false;
+    }
+
+    if (std::strcmp(tensor->name, "l_final") == 0) {
+        layer_id = LLAMA_DFLASH_FINAL_LAYER_ID;
+        return true;
     }
 
     static constexpr const char * prefix = "l_out-";
@@ -925,6 +935,7 @@ bool llama_spec_get_dflash_feature_view(
     if (!llama_spec_materialize_dflash_rows_prepared(ctx, row_count, row_width, n_layers, row_indices, ctx->dflash.feature_view_buffer, view.width)) {
         return false;
     }
+    view.packed_data = ctx->dflash.feature_view_buffer.data();
 
     view.rows.reserve(batch_indices.size());
     for (int32_t batch_index : batch_indices) {
@@ -987,6 +998,7 @@ bool llama_spec_get_dflash_feature_view_for_seq(
     if (!llama_spec_materialize_dflash_rows_prepared(ctx, row_count, row_width, n_layers, row_indices, ctx->dflash.feature_view_buffer, view.width)) {
         return false;
     }
+    view.packed_data = ctx->dflash.feature_view_buffer.data();
 
     view.rows.reserve(row_indices.size());
     for (size_t i = 0; i < batch_indices.size(); ++i) {

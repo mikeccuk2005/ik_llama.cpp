@@ -235,9 +235,9 @@
 #define GGML_MAX_DIMS           4
 #define GGML_MAX_PARAMS         2048
 #ifndef GGML_MAX_CONTEXTS
-// Maximum number of model contexts (e.g., for model shards).
-// Increase this value using -DGGML_MAX_CONTEXTS=<value> in CMake
-// if you need to load more than 64 model shards.
+// Legacy build setting; this does not limit the number of live ggml_context objects.
+// The llama.cpp Windows model loader uses values above 512 to raise the stdio
+// limit when loading models split into many shards.
 #define GGML_MAX_CONTEXTS       64
 #endif
 #ifndef GGML_MAX_SRC
@@ -377,7 +377,9 @@ extern "C" {
     GGML_API void        ggml_fp32_to_fp16_row(const float *, ggml_fp16_t *, int64_t);
 
     // google brain half-precision bfloat16
+    typedef struct { uint8_t bits; } ggml_fp8_e4m3_t;
     typedef struct { uint16_t bits; } ggml_bf16_t;
+    GGML_API void ggml_fp8_e4m3_to_bf16_row(const ggml_fp8_e4m3_t *, ggml_bf16_t *, int64_t);
     GGML_API ggml_bf16_t ggml_fp32_to_bf16(float);
     GGML_API float       ggml_bf16_to_fp32(ggml_bf16_t);  // consider just doing << 16
     GGML_API void        ggml_bf16_to_fp32_row(const ggml_bf16_t *, float *, int64_t);
@@ -420,14 +422,15 @@ extern "C" {
         GGML_TYPE_F64       = 28,
         GGML_TYPE_IQ1_M     = 29,
         GGML_TYPE_BF16      = 30,
-        GGML_TYPE_Q4_0_4_4  = 31,
-        GGML_TYPE_Q4_0_4_8  = 32,
-        GGML_TYPE_Q4_0_8_8  = 33,
+        // GGML_TYPE_Q4_0_4_4  = 31, <--- retired
+        // GGML_TYPE_Q4_0_4_8  = 32, <--- retired
+        // GGML_TYPE_Q4_0_8_8  = 33, <--- retired
         GGML_TYPE_I2_S      = 36,  // So we are able to consume MS BitNet I2_S quants
         GGML_TYPE_MXFP4     = 39,  // so we are compatible with mainline
         GGML_TYPE_NVFP4     = 40,
         GGML_TYPE_Q1_0_G128 = 41,  // Bonsai 1-bit quants
         GGML_TYPE_Q2_0      = 42,  // same type id as mainline GGML_TYPE_Q2_0
+        GGML_TYPE_F8_E4M3   = 43,
         //
         //
         GGML_TYPE_Q8_0_X4 = 97,
@@ -472,6 +475,8 @@ extern "C" {
         GGML_TYPE_TQP6       = 166, // pair trellis K=6, group 128 (Agention; on-disk id 148, remapped at load)
         GGML_TYPE_TQP7       = 167, // pair trellis K=7, group 128 (Agention; on-disk id 149, remapped at load)
         GGML_TYPE_NVFP4_KS   = 168,
+        GGML_TYPE_F8_E4M3_KS = 169,
+        GGML_TYPE_F8_E4M3_B128 = 170,
 
         GGML_TYPE_Q4_0_R8    = 202,
         GGML_TYPE_Q5_0_R4    = 206,
@@ -550,9 +555,6 @@ extern "C" {
         GGML_FTYPE_MOSTLY_IQ1_M   = 23, // except 1d tensors
         GGML_FTYPE_MOSTLY_BF16    = 24, // except 1d tensors
         GGML_FTYPE_MOSTLY_MXFP4   = 25, // except 1d tensors, using 26 to be compatible with mainline
-        GGML_FTYPE_MOSTLY_Q4_0_4_4 = 26, // except 1d tensors
-        GGML_FTYPE_MOSTLY_Q4_0_4_8 = 27, // except 1d tensors
-        GGML_FTYPE_MOSTLY_Q4_0_8_8 = 28, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q1_0_128 = 29, // except 1d tensors
         //
         GGML_FTYPE_MOSTLY_Q6_0    = 127, // except 1d tensors
@@ -563,8 +565,8 @@ extern "C" {
         GGML_FTYPE_MOSTLY_IQ4_K   = 132, // except 1d tensors
         GGML_FTYPE_MOSTLY_IQ5_K   = 133, // except 1d tensors
         GGML_FTYPE_MOSTLY_IQ6_K   = 134, // except 1d tensors
-        // depricated: GGML_FTYPE_MOSTLY_IQ2_TN  = 135, // except 1d tensors
-        // depricated: GGML_FTYPE_MOSTLY_IQ1_TN  = 136, // except 1d tensors
+        // deprecated: GGML_FTYPE_MOSTLY_IQ2_TN  = 135, // except 1d tensors
+        // deprecated: GGML_FTYPE_MOSTLY_IQ1_TN  = 136, // except 1d tensors
         GGML_FTYPE_MOSTLY_IQ4_KS  = 137, // except 1d tensors
         GGML_FTYPE_MOSTLY_IQ2_KS  = 138, // except 1d tensors
         GGML_FTYPE_MOSTLY_IQ4_KSS = 139, // except 1d tensors
@@ -749,6 +751,10 @@ extern "C" {
         GGML_OP_DS4_COMP,
 
         GGML_OP_FMA,
+        GGML_OP_MULTI_ADD_UNARY,
+        GGML_OP_INKLING2_CLIP,
+        GGML_OP_INKLING2_MIX,
+        GGML_OP_INKLING2_CONV,
 
         GGML_OP_COUNT,
     };
@@ -798,6 +804,7 @@ extern "C" {
         GGML_TENSOR_FLAG_OUTPUT = 2,
         GGML_TENSOR_FLAG_PARAM  = 4,
         GGML_TENSOR_FLAG_LOSS   = 8, // ...defines loss for numerical optimization (multiple loss tensors add up)
+        GGML_TENSOR_FLAG_CROSS_SPLIT = 16, // ...has a reader outside the graph that the backend receives
     };
 
     enum ggml_tri_type {
@@ -1241,6 +1248,14 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b);
 
+    GGML_API struct ggml_tensor * ggml_multi_add_unary_scale(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * gate,
+            struct ggml_tensor  * up,
+            int                   nadd,
+            float                 scale,
+            enum ggml_unary_op    unary_op);
+
     // Source may be F32, F16, or a supported quantized type; output is always F32.
     GGML_API struct ggml_tensor * ggml_hadamard(
             struct ggml_context * ctx,
@@ -1548,6 +1563,19 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b);
 
+    GGML_API struct ggml_tensor * ggml_inkling2_clip(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            float scale, float bias,
+            float limit,
+            float clamp_min, float clamp_max);
+
+    GGML_API struct ggml_tensor * ggml_inkling2_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * qk,
+            float                 kq_scales);
+
     //
     // *** from mainline begin ***
     //
@@ -1809,6 +1837,9 @@ extern "C" {
             struct ggml_tensor  * a_up_b,
             struct ggml_tensor  * a_gate_b,
             enum ggml_unary_op    op);
+
+    // Leave all-inactive CPU results unwritten. Consumers must ignore them
+    GGML_API void ggml_moe_up_gate_set_no_write_empty(struct ggml_tensor * dst);
 
     GGML_API struct ggml_tensor * ggml_fused_up_gate(
             struct ggml_context * ctx,
@@ -2566,7 +2597,7 @@ extern "C" {
             struct ggml_tensor  * a,
             float                 c);
 
-    // Overwrite values in a with c for the indeces stored in b
+    // Overwrite values in a with c for the indices stored in b
     GGML_API struct ggml_tensor * ggml_blend(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
@@ -2661,6 +2692,15 @@ extern "C" {
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
 
+    // weight: [Kd, distance]; rs: [Kd, query head, query row]. The last weight column applies beyond the extent.
+    // positions follow query and KV view order.
+    GGML_API void ggml_flash_attn_ext_add_rel_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * weight,
+            struct ggml_tensor * rs,
+            struct ggml_tensor * pos_q,
+            struct ggml_tensor * pos_k);
+
     // Latent attention over a packed K/V cache with an independently-visible K/V prefix.
     // The value vector of cache row n is cache[dv_off .. dv_off+dv, n] (MLA "absorbed"
     // layout: openPangu packs [ckv|k_pe] -> dv_off=0; DeepSeek/GLM_DSA packs [k_pe|ckv]
@@ -2717,6 +2757,12 @@ extern "C" {
            struct ggml_tensor  * d,
            bool                  masked);
 
+    // ssm_conv: two layouts, selected by the caller
+    //   legacy (Mamba-1 / GDN / LFM2 / OpenPangu): s = conv state {d_conv-1, d_inner, n_kv},
+    //       x = input {d_inner, n_tokens}, sq = per-token seq slots {n_kv, n_tokens}.
+    //   mamba-2 (Nemotron-H etc.): s = conv_x {d_conv-1 + n_t, d_inner, n_s}, x = NULL,
+    //       c = conv1d.weight, sq = NULL. Returns only the conv result; the caller slides
+    //       the state window in the graph (mirrors upstream llama.cpp).
     GGML_API struct ggml_tensor * ggml_ssm_conv(
             struct ggml_context * ctx,
             struct ggml_tensor  * s,
@@ -2724,6 +2770,14 @@ extern "C" {
             struct ggml_tensor  * c,
             struct ggml_tensor  * sq,
             struct ggml_tensor  * saved_steps);
+
+   GGML_API struct ggml_tensor * ggml_ssm_conv_ink2(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * s,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * c,
+            struct ggml_tensor  * delta,
+            float                 scale);
 
     GGML_API struct ggml_tensor * ggml_ssm_scan(
             struct ggml_context * ctx,
@@ -2734,6 +2788,31 @@ extern "C" {
             struct ggml_tensor  * B,
             struct ggml_tensor  * C,
             struct ggml_tensor  * sq);
+
+    // Mamba-2 layout (Nemotron-H etc.): x is {head_dim, n_head, n_seq_tokens, n_seqs}, sq is
+    // the {n_seqs} int32 ids tensor and K (>= 1) selects the number of state snapshots kept in
+    // the result. Separate entry point so the legacy signature above stays untouched.
+    GGML_API struct ggml_tensor * ggml_ssm_scan_m2(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * s,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * dt,
+            struct ggml_tensor  * A,
+            struct ggml_tensor  * B,
+            struct ggml_tensor  * C,
+            struct ggml_tensor  * sq,
+            int64_t               K,
+            struct ggml_tensor  * state_out); // optional: write the final state there (K must be 1)
+
+    // Mamba-2 layout of the 1-D convolution: s is conv_x {d_conv - 1 + n_t, ch, n_s} and c is
+    // the conv weight {d_conv, ch}; returns the convolution of the sliding window. This builds
+    // the same op as the legacy call with x == NULL (the encoding upstream llama.cpp uses for
+    // the Mamba-2 form, and the one the CUDA backend dispatches on); the named entry point just
+    // keeps callers from passing a null argument.
+    GGML_API struct ggml_tensor * ggml_ssm_conv_m2(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * s,
+            struct ggml_tensor  * c);
 
     // partition into non-overlapping windows with padding if needed
     // example:
@@ -3059,6 +3138,16 @@ extern "C" {
     // when plan.work_size > 0, caller must allocate memory for plan.work_data
     GGML_API struct ggml_cplan ggml_graph_plan   (const struct ggml_cgraph * cgraph, int n_threads /*= GGML_DEFAULT_N_THREADS*/);
     GGML_API enum ggml_status  ggml_graph_compute(      struct ggml_cgraph * cgraph, struct ggml_cplan * cplan);
+
+    // Copy host memory ranges in parallel with the thread team and CPU placement of the last
+    // ggml_graph_compute call. Call from the thread that runs ggml_graph_compute.
+    // Returns false (nothing copied) if no such team exists (no OpenMP, or a single thread).
+    struct ggml_host_copy_range {
+        void       * dst;
+        const void * src;
+        size_t       bytes;
+    };
+    GGML_API bool              ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_items);
     // same as ggml_graph_compute() but the work data is allocated as a part of the context
     // note: the drawback of this API is that you must have ensured that the context has enough memory for the work data
     GGML_API enum ggml_status  ggml_graph_compute_with_ctx(struct ggml_context * ctx, struct ggml_cgraph * cgraph, int n_threads);
