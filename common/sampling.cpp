@@ -555,7 +555,28 @@ static llama_token llama_sampling_sample_impl(
     if (llama_sampling_greedy_from_logits(ctx_sampling, ctx_cfg, grammar_first)) {
         // the logit bias is added in place, as llama_sampling_prepare_impl() does it; the
         // n_vocab candidates are not built
-        float * logits = llama_get_logits_ith(ctx_main, idx);
+        // the server can supply the row externally (its context decoded a later run in the
+        // same batch): work on the scratch copy, same mapping as prepare_impl
+        float * logits;
+        if (ctx_sampling->external_logits != nullptr) {
+            const int64_t k = (int64_t) idx - ctx_sampling->external_logits_base;
+            const int n_vocab_g = llama_n_vocab(llama_get_model(ctx_main));
+            if (k < 0 || (size_t) (k + 1) * (size_t) n_vocab_g > ctx_sampling->external_logits_size) {
+                LOG_ERR("%s: external logits row %d out of range (base=%d, size=%zu)\n",
+                        __func__, (int) k, ctx_sampling->external_logits_base,
+                        ctx_sampling->external_logits_size);
+                return 0;
+            }
+            const float * row = ctx_sampling->external_logits + (size_t) k * (size_t) n_vocab_g;
+            ctx_sampling->external_logits_scratch.assign(row, row + n_vocab_g);
+            logits = ctx_sampling->external_logits_scratch.data();
+        } else {
+            logits = llama_get_logits_ith(ctx_main, idx);
+        }
+        if (logits == nullptr) {
+            LOG_ERR("%s: no logits for idx=%d, skipping greedy sample\n", __func__, idx);
+            return 0;
+        }
         for (auto it = params.logit_bias.begin(); it != params.logit_bias.end(); it++) {
             logits[it->first] += it->second;
         }
