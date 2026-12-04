@@ -3823,6 +3823,111 @@ static void mul_mat_nvfp4_ks_q8_2_x4(int n, const void * vx, size_t bx, const Da
     }
 }
 
+#ifdef HAVE_FANCY_SIMD
+//
+// Fast AVX-512 VNNI GEMV for NVFP4_KS rows (small nrc_y, i.e. decode).
+//
+// Each NVFP4_KS row starts with a fp32 row scale, followed by block_nvfp4 blocks of 64 values
+// (4 e4m3 scales, one per 16 values, plus 32 nibble bytes). Nibbles are expanded with the signed
+// doubled-value table kvalues_mxfp4 (2*v in [-12, 12]) via a single shuffle, matching the quants
+// of the legacy kernel; since _mm512_dpbusd_epi32 needs an unsigned first operand, the sign of
+// each quant is folded into the activation bytes (same trick as SignedDot) and the absolute
+// values feed the dpbusd. The dot of one block lands in the 16 int32 lanes of a zmm grouped
+// 4-by-4, exactly matching the 4 e4m3 sub-blocks (lanes 0-3 -> d[0], ..., lanes 12-15 -> d[3]);
+// the fp32 scales are multiplied into the fp32 accumulator after the integer dots, same pattern
+// as the iq4_nl/q4_0 kernels. This computes the same products as mul_mat_nvfp4_ks_q8_2_x4 above,
+// differing only in the fp32 summation order.
+//
+template <int nrc_y>
+static void mul_mat_nvfp4_ks_q8_2_x4_avx512(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
+    // AVX-512 VNNI decode GEMV for NVFP4_KS: integer nibble unpack + per-16-value e4m3 scales applied to the fp accumulator.
+    Q8<nrc_y, block_q8_2> q8(info);
+    const int nb = n/QK_NVFP4;
+    const auto m4     = _mm256_set1_epi8(0xf);
+    const auto values = load_mxfp4_values_256();
+    // Permute indices that produce v0 = [lo(0-7), hi(0-7), lo(8-15), hi(8-15)] and v1 = the same for qs bytes 16-31
+    // from the lo/hi nibble vectors (indices are into the concatenation [lo | hi]).
+    const __m256i idx0 = _mm256_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 32, 33, 34, 35, 36, 37, 38, 39,
+                                          8, 9, 10, 11, 12, 13, 14, 15, 40, 41, 42, 43, 44, 45, 46, 47);
+    const __m256i idx1 = _mm256_setr_epi8(16, 17, 18, 19, 20, 21, 22, 23, 48, 49, 50, 51, 52, 53, 54, 55,
+                                          24, 25, 26, 27, 28, 29, 30, 31, 56, 57, 58, 59, 60, 61, 62, 63);
+    const auto bcast4   = _mm512_setr_epi32(0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3);
+    const auto bcast8lo = _mm512_setr_epi32(0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1);
+    const auto bcast8hi = _mm512_setr_epi32(2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3);
+    const auto zero512  = _mm512_setzero_si512();
+
+    auto unpack = [&m4, &values, &idx0, &idx1] (const block_nvfp4& x, __m512i& qx) {
+        // Expand the 32 nibble bytes of one block into 64 signed int8 quants 2*v, values 0..63 in order.
+        auto bits = _mm256_loadu_si256((const __m256i *)x.qs);
+        auto lo = _mm256_and_si256(bits, m4);
+        auto hi = _mm256_and_si256(_mm256_srli_epi16(bits, 4), m4);
+        auto v0 = _mm256_shuffle_epi8(values, _mm256_permutex2var_epi8(lo, idx0, hi));
+        auto v1 = _mm256_shuffle_epi8(values, _mm256_permutex2var_epi8(lo, idx1, hi));
+        qx = _mm512_inserti64x4(_mm512_castsi256_si512(v0), v1, 1);
+    };
+    auto scales = [&bcast4] (const block_nvfp4& x, float d) {
+        // e4m3 block scales times the row scale, broadcast to the 4 accumulator lanes of each 16-value sub-block.
+        uint32_t aux32; std::memcpy(&aux32, x.d, 4);
+        auto s4 = _mm_cvtph_ps(_mm_slli_epi16(_mm_cvtepu8_epi16(_mm_cvtsi32_si128(aux32)), 7));
+        auto s512 = _mm512_castsi512_ps(_mm512_permutexvar_epi32(bcast4, _mm512_castps_si512(_mm512_castps128_ps512(s4))));
+        return _mm512_mul_ps(s512, _mm512_set1_ps(d));
+    };
+    auto dot = [zero512] (__m512i qx, __mmask64 neg, __m512i y) {
+        // Fold the sign of each quant into the activation bytes, then unsigned-bytes x signed-bytes dot.
+        return _mm512_dpbusd_epi32(zero512, _mm512_abs_epi8(qx), _mm512_mask_sub_epi8(y, neg, zero512, y));
+    };
+
+    __m512  acc[nrc_y];
+    __m512i qx[2];
+    __mmask64 neg[2];
+    for (int ix = 0; ix < nrc_x; ++ix) {
+        const float * dptr = (const float *)((const char *)vx + ix*bx);
+        const block_nvfp4 * x = (const block_nvfp4 *)(dptr + 1);
+        const float d = 128*dptr[0];
+        for (int iy = 0; iy < nrc_y; ++iy) acc[iy] = _mm512_setzero_ps();
+        for (int ib2 = 0; ib2 < nb/2; ++ib2) {
+            unpack(x[2*ib2+0], qx[0]);
+            unpack(x[2*ib2+1], qx[1]);
+            neg[0] = _mm512_movepi8_mask(qx[0]);
+            neg[1] = _mm512_movepi8_mask(qx[1]);
+            auto sA = scales(x[2*ib2+0], d);
+            auto sB = scales(x[2*ib2+1], d);
+            for (int iy = 0; iy < nrc_y; ++iy) {
+                const block_q8_2_x4 * y4 = (const block_q8_2_x4 *)(q8.y[iy] + 4*ib2);
+                auto dy = _mm512_castps128_ps512(convert_scales_s((const uint16_t *)y4->d));
+                auto sumA = dot(qx[0], neg[0], _mm512_loadu_si512((const char *)y4->qs));
+                acc[iy] = _mm512_fmadd_ps(_mm512_mul_ps(sA, _mm512_permutexvar_ps(bcast8lo, dy)),
+                                          _mm512_cvtepi32_ps(sumA), acc[iy]);
+                auto sumB = dot(qx[1], neg[1], _mm512_loadu_si512((const char *)y4->qs + 64));
+                acc[iy] = _mm512_fmadd_ps(_mm512_mul_ps(sB, _mm512_permutexvar_ps(bcast8hi, dy)),
+                                          _mm512_cvtepi32_ps(sumB), acc[iy]);
+            }
+        }
+        if (nb%2) {
+            const int ib = nb - 1;
+            unpack(x[ib], qx[0]);
+            neg[0] = _mm512_movepi8_mask(qx[0]);
+            uint32_t aux32; std::memcpy(&aux32, x[ib].d, 4);
+            auto s4 = _mm_cvtph_ps(_mm_slli_epi16(_mm_cvtepu8_epi16(_mm_cvtsi32_si128(aux32)), 7));
+            for (int iy = 0; iy < nrc_y; ++iy) {
+                const block_q8_2 * y = q8.y[iy] + 2*ib;
+                float dy0 = GGML_BF16_TO_FP32(ggml_bf16_t{y[0].d});
+                float dy1 = GGML_BF16_TO_FP32(ggml_bf16_t{y[1].d});
+                auto s128 = _mm_mul_ps(_mm_mul_ps(s4, _mm_setr_ps(dy0, dy0, dy1, dy1)), _mm_set1_ps(d));
+                auto s512 = _mm512_permutexvar_ps(bcast4, _mm512_castps128_ps512(s128));
+                auto ya = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *)y[0].qs)),
+                                             _mm256_loadu_si256((const __m256i *)y[1].qs), 1);
+                auto sumi = dot(qx[0], neg[0], ya);
+                acc[iy] = _mm512_fmadd_ps(s512, _mm512_cvtepi32_ps(sumi), acc[iy]);
+            }
+        }
+        for (int iy = 0; iy < nrc_y; ++iy) {
+            info.store(ix, iy, _mm512_reduce_add_ps(acc[iy]));
+        }
+    }
+}
+#endif
+
 template <typename Dequantizer> void set_functions(std::array<mul_mat_t, IQK_MAX_NY>& funcs) {
     if constexpr (std::is_same_v<Dequantizer, Q4_0_Unpacker> || std::is_same_v<Dequantizer, Q5_0_Unpacker>) {
         IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qX_0_q8_0_T, Dequantizer, funcs)
@@ -3990,7 +4095,11 @@ bool iqk_set_kernels_legacy_quants(int ne00, int typeA, int typeB, std::array<mu
             set_functions<MXFP4_Unpacker>(kernels);
             break;
         case GGML_TYPE_NVFP4_KS:
+#ifdef HAVE_FANCY_SIMD
+            IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_nvfp4_ks_q8_2_x4_avx512, kernels);
+#else
             IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_nvfp4_ks_q8_2_x4, kernels);
+#endif
             break;
         case GGML_TYPE_IQ3_KS_R16:
 #ifdef HAVE_FANCY_SIMD
