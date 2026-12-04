@@ -5457,6 +5457,11 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
         };
 
         int ret = 0;
+        // A captured logits row is only valid within this batch; clear the flag before any run
+        // of this batch can capture, so captures done after a slot's own run survive to sampling.
+        for (auto & slot : slots) {
+            slot.logits_cache_is_main = false;
+        }
         // A single context prefilling alone may borrow the whole process team: half a box of
         // threads is what caps per-request prefill. Concurrent prefills keep their own halves.
         bool wide = false;
@@ -5576,7 +5581,6 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
 
         for (auto & slot : slots) {
             slot.i_batch_local = -1;
-            slot.logits_cache_is_main = false;
             if (slot.i_batch >= i && slot.i_batch < i + n_tokens) {
                 slot.i_batch_local = to_local(slot.i_batch);
             }
@@ -5763,6 +5767,10 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
                 slot.ctx_sampling->external_logits      = slot.logits_cache.data();
                 slot.ctx_sampling->external_logits_base = tok_idx;
                 slot.ctx_sampling->external_logits_size = slot.logits_cache.size() * sizeof(float);
+            } else if (slot.i_batch_dft.empty() && slot.ctx_sampling != nullptr) {
+                // no capture this batch and no drafted rows: never sample from a stale cached row
+                slot.ctx_sampling->external_logits      = nullptr;
+                slot.ctx_sampling->external_logits_size = 0;
             }
 
             if (slot.uses_mtp() && slot.n_decoded == 0) {
