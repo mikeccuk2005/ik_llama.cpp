@@ -16,8 +16,8 @@ the production box; each table says which machine it came from.
 | `--numa mirror` | weights + KV duplicated per NUMA node, pinned threads, hierarchical barrier | tg **1.3-1.6×** vs single socket (2-socket Xeon) |
 | `--numa mirror-nonexp` + `--numa-expert-cache-mb` | MoE: mirror dense only, share experts, cache hot peer experts per node | repairs prefill **47 → 204 t/s** on a 176B MoE |
 | `--numa-ctx-split` (per-node contexts) + full-team solo prefill | one llama_context per socket, slots pinned to a context | solo prefill **287 → 573 t/s** (2.0×), decode unchanged |
-| Speculation with `-np > 1` (`--spec-parallel`, per-sequence spec checkpoints) | ngram/MTP drafting actually runs with parallel slots | aggregate decode **14.1 → 20.4 t/s** (ngram-mod) |
-| Batched decoding at depth (mixed-batch split, one decoder thread per context, per-slot logits rows) | concurrent long-context slots no longer crash | crash (`GGML_ASSERT`) → **29-33 t/s** aggregate at 4k depth |
+| Speculation with `-np > 1` (`--spec-parallel auto\|on\|off`, default auto; per-sequence spec checkpoints) | ngram/MTP drafting runs with parallel slots, auto-enabled when a draft chain is configured | aggregate decode **14.1 → 20.4 t/s** (ngram-mod) |
+| Batched decoding at depth (mixed-batch split, one decoder thread per context, per-slot logits rows kept alive until sampling) | concurrent long-context slots no longer crash | crash (`GGML_ASSERT`) → **29-33 t/s** aggregate at 4k depth |
 | `/rerank`, `/v1/rerank`, `/score`, `/v1/score` | generative reranker behind the standard Cohere/OpenAI shapes | query + 3 docs in **1.1 s**, one forward pass per doc |
 | Qwen3-VL vision: image docs in rerank/score, `images` in `/v1/systemone`, embedding width fix | rerank/decide/embed with pictures | image decision **0.9996** confidence; embeddings 4096-dim, correct |
 | KV `q6_0` + flash attention on serving ports | ~3× cheaper KV at 2M-token contexts | KV **48 → 19.5 GiB**, quality unchanged (cos 0.9965 vs f16) |
@@ -100,6 +100,9 @@ bound workloads and stays off by default.
 Upstream refuses MTP/ngram drafts with `-np > 1`. This fork adds per-sequence speculative KV
 checkpoints, shared whole-state shadows, per-slot drafted-logits copies, and the
 `--spec-parallel` opt-in, plus `--max-mtp-concurrent` to cap how many slots draft at once.
+`--spec-parallel` is tri-state (`auto|on|off`, default `auto`): `auto` runs the spec stages
+whenever a draft chain is configured and `-np > 1`, so service scripts don't need the flag;
+bare `--spec-parallel` still forces it on and `LLAMA_ARG_SPEC_PARALLEL` sets it process-wide.
 
 **Before/after** — np2 ctx-split on the 176B MoE, coding prompts, 400 max tokens:
 
@@ -118,6 +121,14 @@ Two or more concurrent sequences at real context depth used to abort inside the 
 (`GGML_ASSERT(inp_s_seq_qnext)` / `RemoteDisconnected`), or sample stale logits after a
 checkpoint restore. Fixes: never mix prefill and decode in one batch block, one decoder thread
 per context (parallel across contexts), per-slot logits-row copies, checkpoint prefix guards.
+
+The logits capture itself then had two leaks of its own, both fixed: `update_slots` cleared the
+per-slot capture flag right after decode, so a slot whose context decoded a later run in the
+same batch sampled through an overwritten context and crashed (`invalid logits id`, nullptr
+segfault) whenever two slots were in flight together, and temperature-0 requests took a greedy
+fast path that ignored the captured row entirely. The flag now clears at batch start and the
+greedy path honors `external_logits`, so concurrent multi-slot decoding no longer crashes at
+any depth.
 
 **Before/after** — 176B MoE, one context, 64 threads, spec on, 128 out per request:
 
@@ -178,6 +189,8 @@ than parked futex waits at 128 threads; that stays reverted.
   sharing a 3.2k-token prefix restores from checkpoint instead of ~5.5 s of re-prefill.
 - `--loglevel off|error|warn|info|debug` replaces the `-v` gate; prompt/cache dumps demoted.
 - `batched-bench`: guard the logits write when pp is zero (no more false failures at np>1).
+- Multi-slot logits rows stay alive until sampling, and the greedy (temperature 0) fast path
+  honors `external_logits` (no more `invalid logits id` segfault with two slots in flight).
 - Hybrid/recurrent archs: warn on interleaved sequence ids, no ctx shift, ubatch clamped to
   the sequence run.
 
@@ -189,7 +202,7 @@ llama-server -m model-176B-IQ4_XS.gguf \
   --numa mirror-nonexp --numa-mirror weights --numa-expert-cache-mb 10000 \
   -t 64 -tb 64 -np 8 -c 2097152 -b 262144 -ub 2048 \
   -fa on -ctk q6_0 -ctv q6_0 \
-  --spec-type ngram-mod:n_max=32,n_min=8,ngram_size_n=12   # add --spec-parallel to draft at np>1
+  --spec-type ngram-mod:n_max=32,n_min=8,ngram_size_n=12   # spec stages run automatically at np>1 (--spec-parallel on|off overrides)
 
 # reranker behind LiteLLM (rerank/score endpoints are compiled in, no extra flag):
 llama-server -m Qwen3-VL-Reranker-8B.gguf --mmproj mmproj.f16.gguf \
