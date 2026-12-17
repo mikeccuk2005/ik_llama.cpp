@@ -1033,13 +1033,14 @@ extern "C" {
     // allocate/free memory bound to a specific NUMA node (mmap + mbind + THP)
     GGML_API void *   ggml_numa_alloc(size_t size, int node);
     GGML_API void     ggml_numa_free(void * ptr, size_t size);
-    // best-effort migrate an already-populated range onto a node (mbind + MPOL_MF_MOVE)
-    GGML_API void     ggml_numa_bind(void * ptr, size_t size, int node);
+    // best-effort migrate an already-populated range onto a node (mbind + MPOL_MF_MOVE);
+    // false (errno set) on failure. ggml-numa.h carries the same decl for the shard build.
+    GGML_API bool     ggml_numa_bind(void * ptr, size_t size, int node);
     // attach/detach per-node copies to a tensor. node_data must have ggml_numa_node_count() entries.
     GGML_API void     ggml_numa_tensor_set_mirror(struct ggml_tensor * tensor, void * const * node_data);
     GGML_API void     ggml_numa_tensor_clear_mirror(struct ggml_tensor * tensor);
     // re-sync node copies after a write that bypassed graph-CPY replication (state restore, K-shift, clear)
-    GGML_API void     ggml_numa_tensor_resync(struct ggml_tensor * tensor);
+    GGML_API void     ggml_numa_tensor_resync_mirror(struct ggml_tensor * tensor);
 
     GGML_API void    ggml_print_object (const struct ggml_object * obj);
     GGML_API void    ggml_print_objects(const struct ggml_context * ctx);

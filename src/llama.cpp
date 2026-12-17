@@ -2269,7 +2269,7 @@ static void llama_kv_cache_compact_swa(struct llama_context & lctx, uint32_t n_t
             }
             ggml_backend_tensor_set(vl, scratch.data(), 0, nbytes);
 #ifdef GGML_NUMA_SHARD
-            ggml_numa_tensor_resync(vl);
+            ggml_numa_tensor_resync_mirror(vl);
 #endif
         }
     }
@@ -3044,9 +3044,9 @@ static void llama_kv_cache_clear(struct llama_kv_cache & cache) {
     // ggml_backend_buffer_clear zeroes only node 0; mirror the zeroing to the other node copies
     // (defensive — cleared cells are normally rewritten before re-read, but keep copies consistent)
     if (!cache.numa_mirror_bufs.empty()) {
-        for (auto * t : cache.k_l) ggml_numa_tensor_resync(t);
-        for (auto * t : cache.v_l) ggml_numa_tensor_resync(t);
-        for (auto * t : cache.s_l) ggml_numa_tensor_resync(t);
+        for (auto * t : cache.k_l) ggml_numa_tensor_resync_mirror(t);
+        for (auto * t : cache.v_l) ggml_numa_tensor_resync_mirror(t);
+        for (auto * t : cache.s_l) ggml_numa_tensor_resync_mirror(t);
     }
 }
 
@@ -10148,7 +10148,7 @@ static int32_t llama_kv_cache_update_internal(struct llama_context & lctx) {
             // Re-sync them. No-op when NUMA mirroring is off. (Cold path: only on context shift.)
             if (!lctx.kv_self.numa_mirror_bufs.empty()) {
                 for (auto * t : lctx.kv_self.k_l) {
-                    ggml_numa_tensor_resync(t);
+                    ggml_numa_tensor_resync_mirror(t);
                 }
             }
 
@@ -15011,9 +15011,9 @@ struct llama_data_read {
         // memcpy), bypassing graph-CPY replication — re-sync the other node copies so attention on
         // node>0 reads the restored K/V, not stale/zero data. No-op when not mirroring.
         if (!kv_self.numa_mirror_bufs.empty()) {
-            for (auto * t : kv_self.k_l) ggml_numa_tensor_resync(t);
-            for (auto * t : kv_self.v_l) ggml_numa_tensor_resync(t);
-            for (auto * t : kv_self.s_l) ggml_numa_tensor_resync(t);
+            for (auto * t : kv_self.k_l) ggml_numa_tensor_resync_mirror(t);
+            for (auto * t : kv_self.v_l) ggml_numa_tensor_resync_mirror(t);
+            for (auto * t : kv_self.s_l) ggml_numa_tensor_resync_mirror(t);
         }
 
         // standard-layout recurrent layers (Nemotron-H): the rolling conv state lives in k_l

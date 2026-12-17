@@ -5867,6 +5867,9 @@ static long ggml_sys_mbind(void * addr, unsigned long len, int mode,
 
 #define GGML_NUMA_HUGE_ALIGN ((size_t) (2u << 20)) // 2 MiB, for transparent huge pages
 
+#ifndef GGML_NUMA_SHARD
+// Mirror versions of the node-memory helpers. The shard build compiles ggml-numa.c, which
+// provides its own alloc/free/bind, so these stay out of the way there.
 void * ggml_numa_alloc(size_t size, int node) {
 #if defined(__gnu_linux__)
     size_t aligned = (size + GGML_NUMA_HUGE_ALIGN - 1) & ~(GGML_NUMA_HUGE_ALIGN - 1);
@@ -5906,10 +5909,10 @@ void ggml_numa_free(void * ptr, size_t size) {
 
 // best-effort migration of an already-populated range (e.g. the original weight buffer) onto a
 // given node. Used to make node 0's "copy" (which aliases the original buffer) node-0-local.
-void ggml_numa_bind(void * ptr, size_t size, int node) {
+bool ggml_numa_bind(void * ptr, size_t size, int node) {
 #if defined(__gnu_linux__)
     if (!ptr || node < 0 || node >= (int) g_state.numa.n_nodes) {
-        return;
+        return false;
     }
     long pg = sysconf(_SC_PAGESIZE);
     if (pg <= 0) pg = 4096;
@@ -5920,11 +5923,13 @@ void ggml_numa_bind(void * ptr, size_t size, int node) {
     unsigned long nodemask[(GGML_NUMA_MAX_NODES + 8 * sizeof(unsigned long) - 1) / (8 * sizeof(unsigned long))];
     memset(nodemask, 0, sizeof(nodemask));
     nodemask[node / bits] |= 1UL << (node % bits);
-    ggml_sys_mbind((void *) aligned_start, len, MPOL_BIND, nodemask, GGML_NUMA_MAX_NODES + 1, MPOL_MF_MOVE);
+    return ggml_sys_mbind((void *) aligned_start, len, MPOL_BIND, nodemask, GGML_NUMA_MAX_NODES + 1, MPOL_MF_MOVE) == 0;
 #else
     UNUSED(ptr); UNUSED(size); UNUSED(node);
+    return false;
 #endif
 }
+#endif // !GGML_NUMA_SHARD
 
 // Configure the hierarchical barrier for the given thread count. Called single-threaded from
 // ggml_graph_compute before workers start. Allocates the node-local counter lines once.
@@ -6007,7 +6012,7 @@ void ggml_numa_tensor_clear_mirror(struct ggml_tensor * tensor) {
 // Cold path only (state restore, K-shift, cache clear): re-copy node 0's bytes into every
 // other node copy of a mirrored tensor, so writes that bypass the graph CPY replication don't
 // leave stale node-local data. No-op when the tensor isn't mirrored. Not on any per-token path.
-void ggml_numa_tensor_resync(struct ggml_tensor * tensor) {
+void ggml_numa_tensor_resync_mirror(struct ggml_tensor * tensor) {
     if (!tensor || !tensor->data_numa) {
         return;
     }
@@ -25809,10 +25814,8 @@ void ggml_compute_forward_flash_attn_ext_f16(
     }
 
 #if GGML_USE_IQK_MULMAT
-    // K/V from this thread's node's copy of the KV cache (k->data, v->data without --numa shard)
-    const int numa_node = ggml_numa_node_for_thread(ith, nth);
-    const void * const k_base = ggml_numa_tensor_data(k, numa_node);
-    const void * const v_base = ggml_numa_tensor_data(v, numa_node);
+    // k_base/v_base: this thread's node-local K/V, declared at the top of the function
+    // (mirrored or sharded; falls back to k->data/v->data when NUMA is inactive)
 
     // For now we do not implement sinks in the iqk FA implementation
     // DSV4 marks its FA nodes with the shared generic-FA backend hint.
@@ -32703,6 +32706,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         /*.ith_total               =*/ ith_total,
         /*.n_barrier               =*/ 0,
         /*.n_barrier_passed        =*/ 0,
+        /*.n_barrier_sub           =*/ 0,
+        /*.n_barrier_passed_sub    =*/ 0,
         /*.abort_callback          =*/ NULL,
         /*.abort_callback_data     =*/ NULL,
         /*.current_chunk           =*/ 0,
